@@ -1,0 +1,18 @@
+# Workspace
+target_folder: /Users/cnootenboom/Documents/Projects/Mangroves/ucm/invest
+data_folder: /Users/cnootenboom/Documents/Projects/Mangroves/ucm/data
+
+# Basic InVEST Inputs
+biophysical_table_path: /Users/cnootenboom/Documents/Projects/Mangroves/ucm_esa_worldcover.csv
+
+# Sigmoid green/water area post-processing inputs
+# The biophysical table must also have a 'water_area' column (1/0), like 'green_area'.
+# Area (ha) at which each sigmoid weight is 0.5 (InVEST green hard threshold = 2 ha),
+# and the logistic scale (ha; smaller = sharper)
+green_area_threshold_ha: 2.0
+green_area_sigmoid_scale_ha: 0.5
+water_area_threshold_ha: 2.0
+water_area_sigmoid_scale_ha: 0.5
+# Cooling capacity given to water area pixels, and the distance (m) water cools over
+water_cooling_capacity: 0.5
+water_area_cooling_distance: 300
