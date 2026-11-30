@@ -1,10 +1,10 @@
-"""Model spec for the UCM with sigmoid green-area and water-area cooling.
+"""Model spec for the UCM with sigmoid green-area and distance-decay water-area cooling.
 
 The spec extends the InVEST Urban Cooling Model (UCM) spec. It:
 
 * keeps every UCM input, adds a ``water_area`` column to the biophysical
-  table, and adds threshold and scale inputs for the green and water
-  sigmoid weights;
+  table, and adds inputs for the green sigmoid weight and the water
+  distance-decay and area-scaling terms;
 * keeps every UCM output, so the file registry also points at the UCM
   intermediates; and
 * adds post-processed copies of the outputs that change (HM onwards) in a
@@ -43,45 +43,37 @@ _biophysical = _ucm_biophysical.model_copy(
 )
 
 
-def _sigmoid_inputs(area: str):
-    """Threshold and scale inputs for the green or water sigmoid weight."""
-    return [
-        spec.NumberInput(
-            id=f"{area}_area_threshold_ha",
-            name=gettext(f"{area} area threshold"),
-            about=gettext(
-                f"Surrounding {area} area at which the {area} sigmoid weight is"
-                " 0.5. InVEST uses a hard threshold of 2 ha for green areas."
-                " Defaults to 2."
-            ),
-            units=u.hectare,
-            expression="value >= 0",
-            required=False,
-        ),
-        spec.NumberInput(
-            id=f"{area}_area_sigmoid_scale_ha",
-            name=gettext(f"{area} area sigmoid scale"),
-            about=gettext(
-                f"Logistic scale of the {area} sigmoid weight. Smaller values"
-                " give a sharper transition, approaching a hard threshold as it"
-                " goes to 0. Defaults to 0.5."
-            ),
-            units=u.hectare,
-            expression="value > 0",
-            required=False,
-        ),
-    ]
-
-
 _new_inputs = [
-    *_sigmoid_inputs("green"),
-    *_sigmoid_inputs("water"),
+    spec.NumberInput(
+        id="green_area_threshold_ha",
+        name=gettext("green area threshold"),
+        about=gettext(
+            "Surrounding green area at which the green sigmoid weight is 0.5."
+            " InVEST uses a hard threshold of 2 ha. Defaults to 2."
+        ),
+        units=u.hectare,
+        expression="value >= 0",
+        required=False,
+    ),
+    spec.NumberInput(
+        id="green_area_sigmoid_scale_ha",
+        name=gettext("green area sigmoid scale"),
+        about=gettext(
+            "Logistic scale of the green sigmoid weight. Smaller values give a"
+            " sharper transition, approaching the InVEST hard threshold as it"
+            " goes to 0. Defaults to 0.5."
+        ),
+        units=u.hectare,
+        expression="value > 0",
+        required=False,
+    ),
     spec.RatioInput(
         id="water_cooling_capacity",
         name=gettext("water cooling capacity"),
         about=gettext(
-            "Cooling capacity given to every water area pixel when"
-            " calculating the cooling effect of nearby water. Defaults to 0.5."
+            "Heat mitigation added at the edge of a water body at least"
+            " 'water area saturation' in area. It is added on top of the local"
+            " cooling capacity and the green area effect. Defaults to 0.5."
         ),
         units=None,
         required=False,
@@ -90,11 +82,35 @@ _new_inputs = [
         id="water_area_cooling_distance",
         name=gettext("water cooling distance"),
         about=gettext(
-            "Distance over which water areas have a cooling effect. Defaults"
-            " to 300."
+            "Distance from the water edge at which the water cooling effect"
+            " has decayed to 5% of its edge value. Defaults to 300."
         ),
         units=u.meter,
-        expression="value >= 0",
+        expression="value > 0",
+        required=False,
+    ),
+    spec.NumberInput(
+        id="water_area_min_ha",
+        name=gettext("minimum water body area"),
+        about=gettext(
+            "Water body area at or below which a water body has no cooling"
+            " effect. Defaults to 0.01."
+        ),
+        units=u.hectare,
+        expression="value > 0",
+        required=False,
+    ),
+    spec.NumberInput(
+        id="water_area_saturation_ha",
+        name=gettext("water area saturation"),
+        about=gettext(
+            "Water body area at and above which the cooling strength stops"
+            " growing. Between the minimum area and this area, strength grows"
+            " with the logarithm of area. Must be greater than the minimum"
+            " water body area. Defaults to 1000."
+        ),
+        units=u.hectare,
+        expression="value > 0",
         required=False,
     ),
 ]
@@ -153,28 +169,25 @@ _new_outputs = [
         "Map of which pixels are water areas (from the 'water_area' column).",
     ),
     _raster_output(
-        "water_cc", "water_cc.tif",
-        "The water cooling capacity on water areas, 0 elsewhere.",
+        "water_distance", "water_distance.tif",
+        "Distance (m) to the nearest water pixel; 0 on water.",
     ),
     _raster_output(
-        "water_area_kernel", "water_area_kernel.tif",
-        "Kernel used to count water pixels within the water cooling distance.",
+        "water_body_area", "water_body_area.tif",
+        "Area (ha) of the water body that the nearest water pixel belongs to.",
+    ),
+    _raster_output(
+        "water_area_factor", "water_area_factor.tif",
+        "Log area factor (0-1) of the nearest water body.",
     ),
     _raster_output(
         "cc_water_park", "cc_water_park.tif",
-        "Exponentially decayed cooling capacity of nearby water areas.",
-    ),
-    _raster_output(
-        "water_area_sum", "water_area_sum.tif",
-        "Number of water pixels within the water cooling distance.",
+        "Heat mitigation added by nearby water, decaying with distance from the"
+        " water edge.",
     ),
     _raster_output(
         "green_area_weight", "green_area_weight.tif",
         "Sigmoid weight (0-1) of the green area effect.",
-    ),
-    _raster_output(
-        "water_area_weight", "water_area_weight.tif",
-        "Sigmoid weight (0-1) of the water area effect.",
     ),
 ]
 
@@ -184,9 +197,10 @@ MODEL_SPEC = spec.ModelSpec(
     about=gettext(
         "Runs the InVEST Urban Cooling model, then recomputes the heat"
         " mitigation index with a sigmoid (rather than hard-threshold) green"
-        " area effect plus an analogous water area effect, and reruns the"
-        " air temperature chain in a 'postprocessing' subfolder of the"
-        " workspace."
+        " area effect plus a water effect that decays with distance from the"
+        " water edge and grows with the logarithm of water body area. It"
+        " then reruns the air temperature chain in a 'postprocessing'"
+        " subfolder of the workspace."
     ),
     userguide="",
     module_name="",
@@ -195,8 +209,8 @@ MODEL_SPEC = spec.ModelSpec(
     input_field_order=[
         *UCM_SPEC.input_field_order,
         ["green_area_threshold_ha", "green_area_sigmoid_scale_ha"],
-        ["water_area_threshold_ha", "water_area_sigmoid_scale_ha"],
         ["water_cooling_capacity", "water_area_cooling_distance"],
+        ["water_area_min_ha", "water_area_saturation_ha"],
     ],
     inputs=_inputs,
     outputs=[*UCM_SPEC.outputs, *_postprocessed_outputs, *_new_outputs],

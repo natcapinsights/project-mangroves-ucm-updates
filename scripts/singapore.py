@@ -108,10 +108,10 @@ ucm_args["ref_eto_raster_path"] = str(interpolated_et0_raster)
 for key in (
     "green_area_threshold_ha",
     "green_area_sigmoid_scale_ha",
-    "water_area_threshold_ha",
-    "water_area_sigmoid_scale_ha",
     "water_cooling_capacity",
     "water_area_cooling_distance",
+    "water_area_min_ha",
+    "water_area_saturation_ha",
 ):
     if args.get(key) is not None:
         ucm_args[key] = args[key]
