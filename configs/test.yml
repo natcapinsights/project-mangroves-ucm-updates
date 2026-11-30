@@ -11,8 +11,8 @@ biophysical_table_path: /Users/cnootenboom/Documents/Projects/Mangroves/ucm_esa_
 # and the logistic scale (ha; smaller = sharper)
 green_area_threshold_ha: 2.0
 green_area_sigmoid_scale_ha: 0.5
-water_area_threshold_ha: 2.0
+water_area_threshold_ha: 0.03
 water_area_sigmoid_scale_ha: 0.5
 # Cooling capacity given to water area pixels, and the distance (m) water cools over
-water_cooling_capacity: 0.5
-water_area_cooling_distance: 300
+water_cooling_capacity: 0.95
+water_area_cooling_distance: 100

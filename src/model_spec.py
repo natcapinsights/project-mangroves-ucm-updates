@@ -43,7 +43,7 @@ _biophysical = _ucm_biophysical.model_copy(
 )
 
 
-def _sigmoid_inputs(area: str):
+def _sigmoid_inputs(area: str, default_threshold: str, default_scale: str):
     """Threshold and scale inputs for the green or water sigmoid weight."""
     return [
         spec.NumberInput(
@@ -52,7 +52,7 @@ def _sigmoid_inputs(area: str):
             about=gettext(
                 f"Surrounding {area} area at which the {area} sigmoid weight is"
                 " 0.5. InVEST uses a hard threshold of 2 ha for green areas."
-                " Defaults to 2."
+                f" Defaults to {default_threshold}."
             ),
             units=u.hectare,
             expression="value >= 0",
@@ -64,7 +64,7 @@ def _sigmoid_inputs(area: str):
             about=gettext(
                 f"Logistic scale of the {area} sigmoid weight. Smaller values"
                 " give a sharper transition, approaching a hard threshold as it"
-                " goes to 0. Defaults to 0.5."
+                f" goes to 0. Defaults to {default_scale}."
             ),
             units=u.hectare,
             expression="value > 0",
@@ -74,14 +74,14 @@ def _sigmoid_inputs(area: str):
 
 
 _new_inputs = [
-    *_sigmoid_inputs("green"),
-    *_sigmoid_inputs("water"),
+    *_sigmoid_inputs("green", "2", "0.5"),
+    *_sigmoid_inputs("water", "0.03", "0.5"),
     spec.RatioInput(
         id="water_cooling_capacity",
         name=gettext("water cooling capacity"),
         about=gettext(
             "Cooling capacity given to every water area pixel when"
-            " calculating the cooling effect of nearby water. Defaults to 0.5."
+            " calculating the cooling effect of nearby water. Defaults to 0.95."
         ),
         units=None,
         required=False,
@@ -91,7 +91,7 @@ _new_inputs = [
         name=gettext("water cooling distance"),
         about=gettext(
             "Distance over which water areas have a cooling effect. Defaults"
-            " to 300."
+            " to 100."
         ),
         units=u.meter,
         expression="value >= 0",

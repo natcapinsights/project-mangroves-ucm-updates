@@ -53,10 +53,12 @@ LOGGER = logging.getLogger(__name__)
 
 TARGET_NODATA = ucm.TARGET_NODATA
 
-_DEFAULT_AREA_THRESHOLD_HA = 2.0
-_DEFAULT_AREA_SIGMOID_SCALE_HA = 0.5
-_DEFAULT_WATER_CC = 0.5
-_DEFAULT_WATER_COOLING_DISTANCE = 300.0
+_DEFAULT_GREEN_AREA_THRESHOLD_HA = 2.0
+_DEFAULT_GREEN_AREA_SIGMOID_SCALE_HA = 0.5
+_DEFAULT_WATER_AREA_THRESHOLD_HA = 0.03
+_DEFAULT_WATER_AREA_SIGMOID_SCALE_HA = 0.5
+_DEFAULT_WATER_CC = 0.95
+_DEFAULT_WATER_COOLING_DISTANCE = 100.0
 
 
 def execute(args: dict[str, Any]) -> dict[str, Any]:
@@ -78,16 +80,18 @@ def execute(args: dict[str, Any]) -> dict[str, Any]:
             scale, in hectares, of the green sigmoid weight. Smaller values
             give a sharper transition. Must be > 0. Defaults to 0.5.
         args['water_area_threshold_ha'] (float): (optional) as
-            ``green_area_threshold_ha``, for water areas. Defaults to 2.
+            ``green_area_threshold_ha``, for water areas. Defaults to 0.03,
+            between the areas at which the log fits of Kang et al. (2023) and
+            Tan et al. (2021) reach zero cooling.
         args['water_area_sigmoid_scale_ha'] (float): (optional) as
             ``green_area_sigmoid_scale_ha``, for water areas. Defaults to 0.5.
         args['water_cooling_capacity'] (float): (optional) cooling capacity
             (0-1) given to every water area pixel. It replaces the UCM CC of
-            water pixels when building ``CC_water_park``. Defaults to 0.5.
+            water pixels when building ``CC_water_park``. Defaults to 0.95.
         args['water_area_cooling_distance'] (float): (optional) distance, in
             metres, over which water areas have a cooling effect. It is used
             for ``CC_water_park`` and the water area sum, in place of
-            ``green_area_cooling_distance``. Defaults to 300.
+            ``green_area_cooling_distance``. Defaults to 100.
 
     Returns:
         dict: the UCM and post-processing file registries merged, mapping
@@ -163,14 +167,14 @@ def execute(args: dict[str, Any]) -> dict[str, Any]:
     # ------------------------------------------------------------------
     # Sigmoid weights and HM
     # ------------------------------------------------------------------
-    for area in ("green", "water"):
+    sigmoid_defaults = {
+        "green": (_DEFAULT_GREEN_AREA_THRESHOLD_HA, _DEFAULT_GREEN_AREA_SIGMOID_SCALE_HA),
+        "water": (_DEFAULT_WATER_AREA_THRESHOLD_HA, _DEFAULT_WATER_AREA_SIGMOID_SCALE_HA),
+    }
+    for area, (default_threshold_ha, default_scale_ha) in sigmoid_defaults.items():
         area_sum_key, weight_key = f"{area}_area_sum", f"{area}_area_weight"
-        threshold_ha = _default(
-            args[f"{area}_area_threshold_ha"], _DEFAULT_AREA_THRESHOLD_HA
-        )
-        scale_ha = _default(
-            args[f"{area}_area_sigmoid_scale_ha"], _DEFAULT_AREA_SIGMOID_SCALE_HA
-        )
+        threshold_ha = _default(args[f"{area}_area_threshold_ha"], default_threshold_ha)
+        scale_ha = _default(args[f"{area}_area_sigmoid_scale_ha"], default_scale_ha)
         nodata = pygeoprocessing.get_raster_info(reg[area_sum_key])["nodata"][0]
         pygeoprocessing.raster_calculator(
             [
