@@ -135,6 +135,7 @@ intermediates in `postprocessing/intermediate/` are:
 | Raster | Contents |
 | --- | --- |
 | `water_area.tif` | Water pixels (from the `water_area` column) |
+| `water_body_labels.tif` | Water body number (1, 2, ...) of each water pixel; 0 elsewhere |
 | `water_distance.tif` | `d`: distance (m) to the nearest water pixel |
 | `water_body_area.tif` | `A`: area (ha) of the nearest water body |
 | `water_area_factor.tif` | `s(A)` |
@@ -143,6 +144,11 @@ intermediates in `postprocessing/intermediate/` are:
 | `water_cooling_distance.tif` | `D(A)` (m) |
 | `cc_water_park.tif` | `CC_water_park` |
 | `green_area_weight.tif` | `w_green` |
+
+The water rasters from `water_distance.tif` to `water_cooling_distance.tif`
+are nodata for pixels more than 3 × the largest cooling distance from any
+water (1.8 km with the defaults), where `CC_water_park` is 0 (see
+[Computation](#computation)).
 
 ## Calibration from the literature
 
@@ -237,6 +243,43 @@ How this compares with the literature:
 
 With no water and a very small green sigmoid scale, HM matches the stock UCM.
 
+## Computation
+
+The water step is processed in blocks from `pygeoprocessing.iterblocks`, so
+its memory use does not grow with the raster size. Each block holds about
+2048 × 2048 pixels (`largest_block`); iterblocks widens the raster's own
+blocks first, so blocks are usually strips the full width of the raster (up to
+16,384 pixels wide):
+
+1. **Labelling.** Each block's water bodies are labelled separately, then
+   bodies that touch across a block edge (including diagonally) are joined.
+   Each body's area and perimeter are added up across blocks, so a lake that
+   spans several blocks gets one area and one LSI.
+2. **Distance.** Each block is read with a halo of 3 × the largest possible
+   cooling distance, `D(A_sat)` (179 pixels at 10 m with the defaults). For
+   every pixel whose nearest water is within the halo, the result is the
+   same as a whole-raster calculation. Beyond it, `CC_water_park` is 0.
+
+Working arrays are 32-bit, and the shape factor is only calculated when it
+is turned on.
+
+Timings on an Apple M1 Max, water step only (synthetic landscapes with 8%
+water):
+
+| Raster size | Time | Memory above baseline |
+| --- | --- | --- |
+| 16M px (≈ Singapore at 10 m) | 6 s | 0.8 GB |
+| 49M px | 20 s | 0.8 GB |
+| 100M px | 44 s | 0.7 GB |
+
+The earlier whole-raster version took 4.5 GB at 49M pixels (about 100 bytes
+per pixel), so it would have needed about 9 GB at 100M pixels. The block-wise
+version is about 40% slower in this step, because the halos overlap, but
+the whole run takes about the same time (45 s for Singapore's size, of
+which 27 s is the stock UCM). A larger `_WATER_BLOCK_PIXELS` in
+[src/waterbody_postprocessing.py](src/waterbody_postprocessing.py) gives
+taller blocks and less overlap, at the cost of more memory per block.
+
 ## Limitations
 
 - **Air mixing.** The UCM's air-mixing step (`t_air_average_radius`)
@@ -246,9 +289,9 @@ With no water and a very small green sigmoid scale, HM matches the stock UCM.
   the literature's area relationship, try a smaller mixing radius.
 - **Nearest water body only.** Each pixel is affected only by the water body
   nearest to it, so a small pond can hide a larger lake slightly farther away.
-- **In-memory calculation.** Water body labelling and the distance transform
-  load the whole raster. For Singapore at 10 m (about 17M pixels), expect a
-  few hundred MB to 1–2 GB.
+- **Cut-off distance.** Water cooling is set to 0 beyond 3 × the largest
+  cooling distance (1.8 km with the defaults), where it would be below
+  about 0.01% of its edge value.
 - **No time variation.** The literature reports strong seasonal differences
   (summer strongest; Wu et al. 2020, Yu et al. 2020). To model seasons, run
   each one separately with its own `t_ref`, `uhi_max`, ET0 and water settings.

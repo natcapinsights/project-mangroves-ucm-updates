@@ -40,6 +40,11 @@ biophysical table and are grouped into water bodies (8-connected). For every
 pixel, ``d`` is the distance (m) between pixel centres to the nearest water
 pixel (0 on water, one pixel width for the first land pixel). ``A`` and
 ``LSI`` belong to the water body that the nearest water pixel is part of.
+The water step is processed in blocks (``pygeoprocessing.iterblocks``), so
+its memory use does not grow with the raster size (see
+``_calculate_water_park``). Water cooling is set to 0 beyond 3 times the
+largest cooling distance, where it would be below about 0.01% of its edge
+value.
 
 * Strength grows with the logarithm of area, from 0 at
   ``A_min = water_area_min_ha`` to 1 at ``A_sat = water_area_saturation_ha``.
@@ -52,7 +57,8 @@ pixel (0 on water, one pixel width for the first land pixel). ``A`` and
 * The optional shape factor uses the landscape shape index
   ``LSI = perimeter / (2 sqrt(pi A))``, which is 1 for a circle. It is
   computed from pixel edges, so a rasterized square scores 1.13 and a
-  rasterized circle 1.27 (large) to about 1.4 (a few pixels across). ``water_shape_exponent`` defaults to 0 (off).
+  rasterized circle 1.27 (large) to about 1.4 (a few pixels across).
+  ``water_shape_exponent`` defaults to 0 (off).
 * The water term is added to HM directly, not compared with CC, so water and
   vegetation cool together. Du et al. (2016) found that more vegetation
   around water strengthens water cooling.
@@ -90,12 +96,17 @@ functions. These outputs go to ``<workspace>/postprocessing`` (see
 """
 
 import logging
+import math
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pygeoprocessing
 import scipy.ndimage
+import scipy.sparse
+import scipy.sparse.csgraph
 from osgeo import gdal
 
 import natcap.invest.urban_cooling_model as ucm
@@ -119,6 +130,14 @@ _DEFAULT_WATER_AREA_MIN_HA = 0.03
 _DEFAULT_WATER_AREA_SATURATION_HA = 1000.0
 # The water effect at the cooling distance, as a fraction of its edge value
 _WATER_DECAY_FRACTION = 0.05
+# The water step is processed in blocks of about this many pixels (the
+# ``largest_block`` of ``pygeoprocessing.iterblocks``), so its memory use
+# does not grow with the raster size.
+_WATER_BLOCK_PIXELS = 2048**2
+# Each block is read with a halo of this many maximum cooling distances. Beyond
+# it the water effect is below 0.05 ** 3 (about 0.01%) of its edge value, and
+# is set to 0.
+_WATER_HALO_COOLING_DISTANCES = 3
 
 
 def execute(args: dict[str, Any]) -> dict[str, Any]:
@@ -157,8 +176,8 @@ def execute(args: dict[str, Any]) -> dict[str, Any]:
             hectares, at or below which a water body has no cooling effect.
             Must be > 0. Defaults to 0.03.
         args['water_area_saturation_ha'] (float): (optional) water body area,
-            in hectares, at and above which the cooling strength stops
-            growing. Must be > ``water_area_min_ha``. Defaults to 1000.
+            in hectares, at and above which the cooling strength and distance
+            stop growing. Must be > ``water_area_min_ha``. Defaults to 1000.
 
     Returns:
         dict: the UCM and post-processing file registries merged, mapping
@@ -233,10 +252,16 @@ def execute(args: dict[str, Any]) -> dict[str, Any]:
             (reg["green_area_sum"], 1),
             (green_area_sum_nodata, "raw"),
             (pixel_area_ha, "raw"),
-            (_default(args["green_area_threshold_ha"], _DEFAULT_GREEN_AREA_THRESHOLD_HA), "raw"),
             (
                 _default(
-                    args["green_area_sigmoid_scale_ha"], _DEFAULT_GREEN_AREA_SIGMOID_SCALE_HA
+                    args["green_area_threshold_ha"], _DEFAULT_GREEN_AREA_THRESHOLD_HA
+                ),
+                "raw",
+            ),
+            (
+                _default(
+                    args["green_area_sigmoid_scale_ha"],
+                    _DEFAULT_GREEN_AREA_SIGMOID_SCALE_HA,
                 ),
                 "raw",
             ),
@@ -311,21 +336,35 @@ def _calculate_water_park(
 
     ``CC_water_park = water_cc * s(A) * f(LSI) * 0.05 ** (d / D(A))``, where
     ``d`` is the distance between pixel centres to the nearest water pixel,
-    and ``A`` and ``LSI`` belong to the water body that pixel is part of.
+    and ``A`` and ``LSI`` belong to the water body that the nearest water
+    pixel is part of.
     ``s`` is the area factor (``_water_area_factor``), ``f`` the shape factor
     (``_water_shape_factor``) and ``D`` the cooling distance
     (``_water_cooling_distance``).
 
-    Water bodies are 8-connected groups of water pixels. The calculation is
-    done in memory, because labelling and the distance transform need the
-    whole raster.
+    Water bodies are 8-connected groups of water pixels. The raster is
+    processed in ``pygeoprocessing.iterblocks`` blocks of about
+    ``_WATER_BLOCK_PIXELS`` pixels, so memory use does not grow with the
+    raster size:
+
+    1. ``_label_water_bodies`` labels the water bodies block by block, joins
+       bodies that cross block edges, and works out each body's area and LSI.
+    2. Each block is then read with a halo of ``_WATER_HALO_COOLING_DISTANCES``
+       times the largest possible cooling distance, ``D(A_sat)``, and
+       distances, factors and ``CC_water_park`` are calculated for the block.
+       Every pixel whose nearest water is within the halo gets the same
+       result as a whole-raster calculation. Beyond the halo, the water
+       effect is below about 0.01% of its edge value: ``CC_water_park`` is 0
+       there, and the distance, area, LSI, factor and cooling distance
+       rasters are nodata. All outputs are nodata where ``water_area`` is
+       nodata.
 
     Args:
         reg (FileRegistry): file registry for ``model_spec.MODEL_SPEC``.
-            Reads ``water_area`` and writes ``water_distance``,
-            ``water_body_area``, ``water_area_factor``, ``water_body_lsi``,
-            ``water_shape_factor``, ``water_cooling_distance`` and
-            ``cc_water_park``.
+            Reads ``water_area`` and writes ``water_body_labels``,
+            ``water_distance``, ``water_body_area``, ``water_area_factor``,
+            ``water_body_lsi``, ``water_shape_factor``,
+            ``water_cooling_distance`` and ``cc_water_park``.
         cell_size (float): pixel size of the aligned UCM rasters, in metres.
         water_cc (float): HM added at the edge of a compact water body of at
             least ``area_saturation_ha``.
@@ -334,8 +373,8 @@ def _calculate_water_park(
         distance_slope_m (float): metres added to the cooling distance per
             unit of ln(area in ha). Must be >= 0.
         area_min_ha (float): water body area, in hectares, with no effect.
-        area_saturation_ha (float): water body area, in hectares, above which
-            strength and distance stop growing.
+        area_saturation_ha (float): water body area, in hectares, at and
+            above which strength and distance stop growing.
         shape_exponent (float): exponent of the shape factor; 0 turns it off.
             Must be >= 0.
 
@@ -348,97 +387,318 @@ def _calculate_water_park(
         raise ValueError("water_area_cooling_distance_slope must be >= 0")
     if shape_exponent < 0:
         raise ValueError("water_shape_exponent must be >= 0")
-    water_area = pygeoprocessing.raster_to_numpy_array(reg["water_area"])
-    nodata_mask = pygeoprocessing.array_equals_nodata(water_area, TARGET_NODATA)
-    is_water = (water_area == 1) & ~nodata_mask
 
-    if is_water.any():
-        labels, n_bodies = scipy.ndimage.label(is_water, structure=np.ones((3, 3)))
-        body_area_ha = np.bincount(labels.ravel()) * (cell_size**2 / 1e4)
-        body_lsi = _water_body_lsi(labels, n_bodies, cell_size)
-        LOGGER.info(
-            "%d water bodies; largest %.1f ha", n_bodies, body_area_ha[1:].max()
-        )
-        distance, (rows, cols) = scipy.ndimage.distance_transform_edt(
-            ~is_water, sampling=cell_size, return_indices=True
-        )
-        nearest_label = labels[rows, cols]
-        del rows, cols, labels
-        nearest_area_ha = body_area_ha[nearest_label]
-        nearest_lsi = body_lsi[nearest_label]
-        del nearest_label
-    else:
-        LOGGER.warning("No water areas found; the water term will be 0.")
-        distance = np.full(water_area.shape, np.inf)
-        nearest_area_ha = np.zeros(water_area.shape)
-        nearest_lsi = np.ones(water_area.shape)
-
-    area_factor = _water_area_factor(nearest_area_ha, area_min_ha, area_saturation_ha)
-    shape_factor = _water_shape_factor(nearest_lsi, shape_exponent)
-    cooling_distance = _water_cooling_distance(
-        nearest_area_ha, distance_1ha_m, distance_slope_m, area_saturation_ha,
-        cell_size,
+    max_cooling_distance = float(
+        _water_cooling_distance(
+            np.array([area_saturation_ha], dtype=np.float32),
+            distance_1ha_m,
+            distance_slope_m,
+            area_saturation_ha,
+            cell_size,
+        )[0]
     )
-    cc_water_park = (
-        water_cc
-        * area_factor
-        * shape_factor
-        * np.power(_WATER_DECAY_FRACTION, distance / cooling_distance)
-    )
+    halo_m = _WATER_HALO_COOLING_DISTANCES * max_cooling_distance
+    halo_px = int(math.ceil(halo_m / cell_size))
 
     raster_info = pygeoprocessing.get_raster_info(reg["water_area"])
-    gt = raster_info["geotransform"]
-    for key, array in [
-        ("water_distance", distance),
-        ("water_body_area", nearest_area_ha),
-        ("water_area_factor", area_factor),
-        ("water_body_lsi", nearest_lsi),
-        ("water_shape_factor", shape_factor),
-        ("water_cooling_distance", cooling_distance),
-        ("cc_water_park", cc_water_park),
-    ]:
-        out = np.where(nodata_mask | ~np.isfinite(array), TARGET_NODATA, array)
-        pygeoprocessing.numpy_array_to_raster(
-            out.astype(np.float32),
-            TARGET_NODATA,
-            (gt[1], gt[5]),
-            (gt[0], gt[3]),
-            raster_info["projection_wkt"],
-            reg[key],
+    n_cols, n_rows = raster_info["raster_size"]
+    temp_dir = tempfile.mkdtemp(dir=Path(reg["water_area"]).parent)
+    try:
+        provisional_path = str(Path(temp_dir) / "provisional_labels.tif")
+        body_area_ha, body_lsi, final_label = _label_water_bodies(
+            reg["water_area"], provisional_path, cell_size
         )
 
+        float_keys = [
+            "water_distance",
+            "water_body_area",
+            "water_area_factor",
+            "water_body_lsi",
+            "water_shape_factor",
+            "water_cooling_distance",
+            "cc_water_park",
+        ]
+        for key in float_keys:
+            pygeoprocessing.new_raster_from_base(
+                reg["water_area"],
+                reg[key],
+                gdal.GDT_Float32,
+                [TARGET_NODATA],
+                fill_value_list=[TARGET_NODATA],
+            )
+        pygeoprocessing.new_raster_from_base(
+            reg["water_area"],
+            reg["water_body_labels"],
+            gdal.GDT_Int32,
+            [TARGET_NODATA],
+            fill_value_list=[TARGET_NODATA],
+        )
+        water_ds = gdal.OpenEx(reg["water_area"], gdal.OF_RASTER)
+        labels_ds = gdal.OpenEx(provisional_path, gdal.OF_RASTER)
+        out_ds = {
+            key: gdal.OpenEx(reg[key], gdal.OF_RASTER | gdal.GA_Update)
+            for key in [*float_keys, "water_body_labels"]
+        }
+        decay_rate = np.float32(-np.log(_WATER_DECAY_FRACTION))
 
-def _water_body_lsi(labels: np.ndarray, n_bodies: int, cell_size: float) -> np.ndarray:
-    """Calculate the landscape shape index of each labelled water body.
+        for block in pygeoprocessing.iterblocks(
+            (reg["water_area"], 1),
+            largest_block=_WATER_BLOCK_PIXELS,
+            offset_only=True,
+        ):
+            r0, c0 = block["yoff"], block["xoff"]
+            r1, c1 = r0 + block["win_ysize"], c0 + block["win_xsize"]
+            # Window = the block plus the halo, clipped to the raster
+            wr0, wr1 = max(r0 - halo_px, 0), min(r1 + halo_px, n_rows)
+            wc0, wc1 = max(c0 - halo_px, 0), min(c1 + halo_px, n_cols)
+            core = (slice(r0 - wr0, r1 - wr0), slice(c0 - wc0, c1 - wc0))
+            window_labels = labels_ds.GetRasterBand(1).ReadAsArray(
+                wc0, wr0, wc1 - wc0, wr1 - wr0
+            )
+            nodata_mask = pygeoprocessing.array_equals_nodata(
+                water_ds.GetRasterBand(1).ReadAsArray(c0, r0, c1 - c0, r1 - r0),
+                TARGET_NODATA,
+            )
+            core_labels = window_labels[core]
 
-    ``LSI = perimeter / (2 * sqrt(pi * area))``, which is 1 for a circle and
-    grows as the shape becomes more complex. The perimeter is the length of
-    pixel edges between a water body and anything else (including the raster
-    edge), so a rasterized square scores 1.13 and a rasterized circle 1.27
-    (large) to about 1.4 (a few pixels across).
+            if (window_labels > 0).any():
+                distance, (rows, cols) = scipy.ndimage.distance_transform_edt(
+                    window_labels == 0, sampling=cell_size, return_indices=True
+                )
+                nearest = window_labels[rows[core], cols[core]]
+                distance = distance[core].astype(np.float32)
+                del rows, cols
+            else:
+                nearest = np.zeros(core_labels.shape, dtype=window_labels.dtype)
+                distance = np.full(core_labels.shape, np.inf, dtype=np.float32)
+            del window_labels
+
+            # Beyond the halo the nearest water may lie outside the window
+            in_reach = (distance <= halo_m) & ~nodata_mask
+            nearest[~in_reach] = 0
+            area_ha = body_area_ha[nearest]
+            area_factor = _water_area_factor(area_ha, area_min_ha, area_saturation_ha)
+            cooling_distance = _water_cooling_distance(
+                area_ha,
+                distance_1ha_m,
+                distance_slope_m,
+                area_saturation_ha,
+                cell_size,
+            )
+            cc_water_park = (
+                water_cc
+                * area_factor
+                * np.exp(
+                    -decay_rate * np.where(in_reach, distance, 0) / cooling_distance
+                )
+            )
+            if shape_exponent > 0:
+                lsi = body_lsi[nearest]
+                shape_factor = _water_shape_factor(lsi, shape_exponent)
+                cc_water_park *= shape_factor
+            else:
+                lsi = None
+                shape_factor = np.float32(1)
+            cc_water_park[~in_reach] = 0
+
+            block_outputs = {
+                "water_distance": distance,
+                "water_body_area": area_ha,
+                "water_area_factor": area_factor,
+                "water_body_lsi": body_lsi[nearest] if lsi is None else lsi,
+                "water_shape_factor": shape_factor,
+                "water_cooling_distance": cooling_distance,
+            }
+            for key, array in block_outputs.items():
+                out = np.broadcast_to(array, in_reach.shape)
+                out = np.where(in_reach, out, TARGET_NODATA).astype(np.float32)
+                out_ds[key].GetRasterBand(1).WriteArray(out, c0, r0)
+            cc_water_park[nodata_mask] = TARGET_NODATA
+            out_ds["cc_water_park"].GetRasterBand(1).WriteArray(
+                cc_water_park.astype(np.float32), c0, r0
+            )
+            body_labels = final_label[core_labels].astype(np.int32)
+            body_labels[nodata_mask] = TARGET_NODATA
+            out_ds["water_body_labels"].GetRasterBand(1).WriteArray(body_labels, c0, r0)
+            del (
+                distance,
+                nearest,
+                area_ha,
+                area_factor,
+                cooling_distance,
+                cc_water_park,
+                lsi,
+                shape_factor,
+                block_outputs,
+                body_labels,
+            )
+
+        for ds in out_ds.values():
+            ds.FlushCache()
+        out_ds = water_ds = labels_ds = ds = None
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _label_water_bodies(
+    water_area_path: str, provisional_path: str, cell_size: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Label water bodies block by block and measure each body's area and LSI.
+
+    Water bodies are 8-connected groups of water pixels. Each
+    ``pygeoprocessing.iterblocks`` block is labelled on its own, with
+    provisional labels that are unique across blocks, and these are written
+    to ``provisional_path``. Labels that touch across a block edge (including
+    diagonally) are then joined into one water body with
+    ``scipy.sparse.csgraph.connected_components``.
+
+    The landscape shape index is ``LSI = perimeter / (2 * sqrt(pi * area))``,
+    which is 1 for a circle. The perimeter is the length of water pixel edges
+    that border non-water, nodata or the raster edge. Two water pixels that
+    share an edge are always in the same 8-connected body, so each block can
+    count its edges with a 1-pixel halo, without knowing other blocks' labels.
+    A rasterized square scores 1.13 and a rasterized circle 1.27 (large) to
+    about 1.4 (a few pixels across).
 
     Args:
-        labels (numpy.ndarray): water body labels (0 = not water), as from
-            ``scipy.ndimage.label``.
-        n_bodies (int): number of water bodies.
+        water_area_path (str): water area raster (1 = water; anything else,
+            including nodata, is not water).
+        provisional_path (str): path for the provisional label raster
+            (int32, 0 = not water).
         cell_size (float): pixel size, in metres.
 
     Returns:
-        numpy.ndarray: LSI indexed by label. Index 0 (not water) is 1.
+        tuple: three arrays indexed by provisional label (index 0 = not
+        water): the area (ha, float32) and LSI (float32) of the water body
+        each provisional label belongs to, and its final label (int64,
+        numbered 1, 2, ...).
     """
-    padded = np.pad(labels, 1)
-    centre = padded[1:-1, 1:-1]
-    edges = np.zeros(n_bodies + 1)
-    for neighbour in (padded[:-2, 1:-1], padded[2:, 1:-1],
-                      padded[1:-1, :-2], padded[1:-1, 2:]):
-        boundary = (centre > 0) & (neighbour != centre)
-        edges += np.bincount(centre[boundary], minlength=n_bodies + 1)
-    perimeter = edges * cell_size
-    area = np.bincount(labels.ravel(), minlength=n_bodies + 1) * cell_size**2
+    info = pygeoprocessing.get_raster_info(water_area_path)
+    n_cols, n_rows = info["raster_size"]
+    pygeoprocessing.new_raster_from_base(
+        water_area_path,
+        provisional_path,
+        gdal.GDT_Int32,
+        [None],
+        fill_value_list=[0],
+    )
+    water_ds = gdal.OpenEx(water_area_path, gdal.OF_RASTER)
+    water_band = water_ds.GetRasterBand(1)
+    labels_ds = gdal.OpenEx(provisional_path, gdal.OF_RASTER | gdal.GA_Update)
+    labels_band = labels_ds.GetRasterBand(1)
+
+    eight_connected = np.ones((3, 3), dtype=bool)
+    pixel_counts, edge_counts = [np.zeros(1)], [np.zeros(1)]
+    offset = 0
+    row_seams, col_seams = set(), set()
+    for block in pygeoprocessing.iterblocks(
+        (water_area_path, 1), largest_block=_WATER_BLOCK_PIXELS, offset_only=True
+    ):
+        r0, c0 = block["yoff"], block["xoff"]
+        r1, c1 = r0 + block["win_ysize"], c0 + block["win_xsize"]
+        if r0:
+            row_seams.add(r0)
+        if c0:
+            col_seams.add(c0)
+        # Read the block with a 1-pixel halo; outside the raster is not water
+        hr0, hr1 = max(r0 - 1, 0), min(r1 + 1, n_rows)
+        hc0, hc1 = max(c0 - 1, 0), min(c1 + 1, n_cols)
+        is_water = np.zeros((r1 - r0 + 2, c1 - c0 + 2), dtype=bool)
+        is_water[hr0 - r0 + 1 : hr1 - r0 + 1, hc0 - c0 + 1 : hc1 - c0 + 1] = (
+            water_band.ReadAsArray(hc0, hr0, hc1 - hc0, hr1 - hr0) == 1
+        )
+        centre = is_water[1:-1, 1:-1]
+        local, n_local = scipy.ndimage.label(centre, structure=eight_connected)
+        boundary_edges = (
+            (~is_water[:-2, 1:-1]).astype(np.uint8)
+            + ~is_water[2:, 1:-1]
+            + ~is_water[1:-1, :-2]
+            + ~is_water[1:-1, 2:]
+        ) * centre
+        pixel_counts.append(np.bincount(local.ravel(), minlength=n_local + 1)[1:])
+        edge_counts.append(
+            np.bincount(
+                local.ravel(), weights=boundary_edges.ravel(), minlength=n_local + 1
+            )[1:]
+        )
+        provisional = np.where(local > 0, local + offset, 0).astype(np.int32)
+        labels_band.WriteArray(provisional, c0, r0)
+        offset += n_local
+        del is_water, centre, local, boundary_edges, provisional
+    labels_band.FlushCache()
+
+    # Join provisional labels that touch across block edges
+    pairs = []
+    for r in sorted(row_seams):
+        above, below = labels_band.ReadAsArray(0, r - 1, n_cols, 2)
+        pairs.extend(_touching_pairs(above, below))
+    for c in sorted(col_seams):
+        left, right = labels_band.ReadAsArray(c - 1, 0, 2, n_rows).T
+        pairs.extend(_touching_pairs(left, right))
+    labels_band = labels_ds = water_band = water_ds = None
+
+    n_nodes = offset + 1
+    if pairs:
+        i, j = np.concatenate([p[0] for p in pairs]), np.concatenate(
+            [p[1] for p in pairs]
+        )
+    else:
+        i = j = np.zeros(0, dtype=np.int64)
+    graph = scipy.sparse.coo_matrix(
+        (np.ones(len(i), dtype=np.int8), (i, j)), shape=(n_nodes, n_nodes)
+    )
+    _, component = scipy.sparse.csgraph.connected_components(graph, directed=False)
+
+    pixels = np.concatenate(pixel_counts)
+    edges = np.concatenate(edge_counts)
+    body_pixels = np.bincount(component, weights=pixels)
+    body_edges = np.bincount(component, weights=edges)
+    area_ha = (body_pixels[component] * cell_size**2 / 1e4).astype(np.float32)
     with np.errstate(divide="ignore", invalid="ignore"):
-        lsi = perimeter / (2 * np.sqrt(np.pi * area))
-    lsi[0] = 1.0
-    return lsi
+        lsi = (
+            body_edges[component]
+            * cell_size
+            / (2 * np.sqrt(np.pi * body_pixels[component] * cell_size**2))
+        )
+    lsi = lsi.astype(np.float32)
+    area_ha[0], lsi[0] = 0, 1
+
+    # Number the water bodies 1, 2, ...
+    _, final_label = np.unique(component[1:], return_inverse=True)
+    final_label = np.concatenate([[0], final_label + 1])
+    if offset:
+        LOGGER.info(
+            "%d water bodies; largest %.1f ha", final_label.max(), area_ha.max()
+        )
+    else:
+        LOGGER.warning("No water areas found; the water term will be 0.")
+    return area_ha, lsi, final_label
+
+
+def _touching_pairs(
+    a: np.ndarray, b: np.ndarray
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Find label pairs that touch across a block edge (8-connected).
+
+    Args:
+        a (numpy.ndarray): labels of the last row (or column) of one block.
+        b (numpy.ndarray): labels of the first row (or column) of the next.
+
+    Returns:
+        list: three ``(labels_a, labels_b)`` int64 array pairs (straight
+        across and the two diagonals) of touching water labels.
+    """
+    pairs = []
+    for shift in (-1, 0, 1):
+        if shift < 0:
+            la, lb = a[-shift:], b[:shift]
+        elif shift > 0:
+            la, lb = a[:-shift], b[shift:]
+        else:
+            la, lb = a, b
+        touching = (la > 0) & (lb > 0)
+        pairs.append((la[touching].astype(np.int64), lb[touching].astype(np.int64)))
+    return pairs
 
 
 def _water_shape_factor(lsi: np.ndarray, shape_exponent: float) -> np.ndarray:
@@ -454,10 +714,10 @@ def _water_shape_factor(lsi: np.ndarray, shape_exponent: float) -> np.ndarray:
         shape_exponent (float): exponent ``k``. Must be >= 0.
 
     Returns:
-        numpy.ndarray: factors between 0 and 1.
+        numpy.ndarray: factors between 0 and 1 (1 where LSI <= 1).
     """
     if shape_exponent == 0:
-        return np.ones(lsi.shape)
+        return np.ones(lsi.shape, dtype=np.float32)
     return np.minimum(np.power(np.maximum(lsi, 1.0), -shape_exponent), 1.0)
 
 
@@ -476,7 +736,8 @@ def _water_cooling_distance(
     and the distance is at least one pixel so it is always > 0.
 
     Args:
-        area_ha (numpy.ndarray): water body area, in hectares.
+        area_ha (numpy.ndarray): water body area, in hectares. Areas of 0
+            (no water body) get the minimum distance.
         distance_1ha_m (float): ``D_1``, the distance for a 1 ha water body.
         distance_slope_m (float): ``k``, metres per unit of ln(area in ha).
         area_saturation_ha (float): area above which the distance stops
@@ -512,7 +773,11 @@ def _water_area_factor(
         numpy.ndarray: factors between 0 and 1.
     """
     with np.errstate(divide="ignore"):
-        s = np.log(area_ha / area_min_ha) / np.log(area_saturation_ha / area_min_ha)
+        # float() keeps a float32 array in float32 (a NumPy float64 scalar
+        # would promote it)
+        s = np.log(area_ha / area_min_ha) / float(
+            np.log(area_saturation_ha / area_min_ha)
+        )
     return np.clip(np.nan_to_num(s, nan=0.0, neginf=0.0), 0, 1)
 
 

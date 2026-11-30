@@ -142,8 +142,7 @@ _new_inputs = [
 ]
 
 _inputs = [
-    _biophysical if i.id == "biophysical_table_path" else i
-    for i in UCM_SPEC.inputs
+    _biophysical if i.id == "biophysical_table_path" else i for i in UCM_SPEC.inputs
 ] + _new_inputs
 
 # ----------------------------------------------------------------------
@@ -178,7 +177,7 @@ _postprocessed_outputs = [
 ]
 
 
-def _raster_output(output_id: str, filename: str, about: str):
+def _intermediate_raster_output(output_id: str, filename: str, about: str):
     """Make a float raster output in the post-processing intermediate folder."""
     return spec.SingleBandRasterOutput(
         id=output_id,
@@ -190,41 +189,66 @@ def _raster_output(output_id: str, filename: str, about: str):
 
 
 _new_outputs = [
-    _raster_output(
-        "water_area", "water_area.tif",
+    _intermediate_raster_output(
+        "water_area",
+        "water_area.tif",
         "Map of which pixels are water areas (from the 'water_area' column).",
     ),
-    _raster_output(
-        "water_distance", "water_distance.tif",
-        "Distance (m) to the nearest water pixel; 0 on water.",
+    spec.SingleBandRasterOutput(
+        id="water_body_labels",
+        path=f"{POSTPROCESSING_DIR}/intermediate/water_body_labels.tif",
+        about=gettext(
+            "Water body number (1, 2, ...) of each water pixel; 0 on other"
+            " pixels."
+        ),
+        data_type=int,
+        units=None,
     ),
-    _raster_output(
-        "water_body_area", "water_body_area.tif",
-        "Area (ha) of the water body that the nearest water pixel belongs to.",
+    _intermediate_raster_output(
+        "water_distance",
+        "water_distance.tif",
+        "Distance (m) to the nearest water pixel; 0 on water. Nodata beyond"
+        " 3 times the largest water cooling distance.",
     ),
-    _raster_output(
-        "water_area_factor", "water_area_factor.tif",
-        "Log area factor (0-1) of the nearest water body.",
+    _intermediate_raster_output(
+        "water_body_area",
+        "water_body_area.tif",
+        "Area (ha) of the water body that the nearest water pixel belongs to."
+        " Nodata beyond 3 times the largest water cooling distance.",
     ),
-    _raster_output(
-        "water_body_lsi", "water_body_lsi.tif",
-        "Landscape shape index of the nearest water body (1 = circle).",
+    _intermediate_raster_output(
+        "water_area_factor",
+        "water_area_factor.tif",
+        "Log area factor (0-1) of the nearest water body. Nodata beyond"
+        " 3 times the largest water cooling distance.",
     ),
-    _raster_output(
-        "water_shape_factor", "water_shape_factor.tif",
-        "Shape factor (0-1) of the nearest water body; 1 when turned off.",
+    _intermediate_raster_output(
+        "water_body_lsi",
+        "water_body_lsi.tif",
+        "Landscape shape index of the nearest water body (1 = circle)."
+        " Nodata beyond 3 times the largest water cooling distance.",
     ),
-    _raster_output(
-        "water_cooling_distance", "water_cooling_distance.tif",
-        "Cooling distance (m) of the nearest water body.",
+    _intermediate_raster_output(
+        "water_shape_factor",
+        "water_shape_factor.tif",
+        "Shape factor (0-1) of the nearest water body; 1 when turned off."
+        " Nodata beyond 3 times the largest water cooling distance.",
     ),
-    _raster_output(
-        "cc_water_park", "cc_water_park.tif",
+    _intermediate_raster_output(
+        "water_cooling_distance",
+        "water_cooling_distance.tif",
+        "Cooling distance (m) of the nearest water body. Nodata beyond"
+        " 3 times the largest water cooling distance.",
+    ),
+    _intermediate_raster_output(
+        "cc_water_park",
+        "cc_water_park.tif",
         "Heat mitigation added by nearby water, decaying with distance from the"
         " water edge.",
     ),
-    _raster_output(
-        "green_area_weight", "green_area_weight.tif",
+    _intermediate_raster_output(
+        "green_area_weight",
+        "green_area_weight.tif",
         "Sigmoid weight (0-1) of the green area effect.",
     ),
 ]
