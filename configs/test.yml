@@ -11,9 +11,13 @@ biophysical_table_path: /Users/cnootenboom/Documents/Projects/Mangroves/ucm_esa_
 # and the logistic scale (ha; smaller = sharper)
 green_area_threshold_ha: 2.0
 green_area_sigmoid_scale_ha: 0.5
-# Water: HM added at the edge of a saturated water body, distance (m) at which the effect
-# decays to 5%, and the areas (ha) of zero effect and of saturation (log scaling between)
-water_cooling_capacity: 0.5
-water_area_cooling_distance: 300
-water_area_min_ha: 0.01
+# Water: HM added at the edge of a compact, saturated water body
+water_cooling_capacity: 0.95
+# Areas (ha) of zero effect and of saturation; strength and distance grow with ln(area) between
+water_area_min_ha: 0.03
 water_area_saturation_ha: 1000
+# Cooling distance (m, to 5% of edge value) of a 1 ha water body, and metres added per ln(ha)
+water_area_cooling_distance: 180
+water_area_cooling_distance_slope: 60
+# Shape factor LSI^-k on strength: 0 = off, 0.66 matches Sun & Chen (2012)
+water_shape_exponent: 0

@@ -4,7 +4,7 @@ The spec extends the InVEST Urban Cooling Model (UCM) spec. It:
 
 * keeps every UCM input, adds a ``water_area`` column to the biophysical
   table, and adds inputs for the green sigmoid weight and the water
-  distance-decay and area-scaling terms;
+  area, distance and shape terms;
 * keeps every UCM output, so the file registry also points at the UCM
   intermediates; and
 * adds post-processed copies of the outputs that change (HM onwards) in a
@@ -71,9 +71,10 @@ _new_inputs = [
         id="water_cooling_capacity",
         name=gettext("water cooling capacity"),
         about=gettext(
-            "Heat mitigation added at the edge of a water body at least"
-            " 'water area saturation' in area. It is added on top of the local"
-            " cooling capacity and the green area effect. Defaults to 0.5."
+            "Heat mitigation added at the edge of a compact water body at"
+            " least 'water area saturation' in area. It is added on top of the"
+            " local cooling capacity and the green area effect. Defaults to"
+            " 0.95."
         ),
         units=None,
         required=False,
@@ -82,11 +83,36 @@ _new_inputs = [
         id="water_area_cooling_distance",
         name=gettext("water cooling distance"),
         about=gettext(
-            "Distance from the water edge at which the water cooling effect"
-            " has decayed to 5% of its edge value. Defaults to 300."
+            "Cooling distance of a 1 ha water body: the distance from the"
+            " water edge at which its cooling effect has decayed to 5% of its"
+            " edge value. Defaults to 180."
         ),
         units=u.meter,
         expression="value > 0",
+        required=False,
+    ),
+    spec.NumberInput(
+        id="water_area_cooling_distance_slope",
+        name=gettext("water cooling distance slope"),
+        about=gettext(
+            "Metres added to the water cooling distance for each unit of"
+            " ln(water body area in ha). 0 gives one fixed distance for every"
+            " water body. Defaults to 60."
+        ),
+        units=u.meter,
+        expression="value >= 0",
+        required=False,
+    ),
+    spec.NumberInput(
+        id="water_shape_exponent",
+        name=gettext("water shape exponent"),
+        about=gettext(
+            "Exponent k of the water shape factor LSI^-k, which reduces the"
+            " cooling strength of complex water bodies. 0 turns it off;"
+            " 0.66 matches Sun & Chen (2012). Defaults to 0."
+        ),
+        units=u.none,
+        expression="value >= 0",
         required=False,
     ),
     spec.NumberInput(
@@ -94,7 +120,7 @@ _new_inputs = [
         name=gettext("minimum water body area"),
         about=gettext(
             "Water body area at or below which a water body has no cooling"
-            " effect. Defaults to 0.01."
+            " effect. Defaults to 0.03."
         ),
         units=u.hectare,
         expression="value > 0",
@@ -104,10 +130,10 @@ _new_inputs = [
         id="water_area_saturation_ha",
         name=gettext("water area saturation"),
         about=gettext(
-            "Water body area at and above which the cooling strength stops"
-            " growing. Between the minimum area and this area, strength grows"
-            " with the logarithm of area. Must be greater than the minimum"
-            " water body area. Defaults to 1000."
+            "Water body area at and above which the cooling strength and"
+            " distance stop growing. Between the minimum area and this area,"
+            " they grow with the logarithm of area. Must be greater than the"
+            " minimum water body area. Defaults to 1000."
         ),
         units=u.hectare,
         expression="value > 0",
@@ -181,6 +207,18 @@ _new_outputs = [
         "Log area factor (0-1) of the nearest water body.",
     ),
     _raster_output(
+        "water_body_lsi", "water_body_lsi.tif",
+        "Landscape shape index of the nearest water body (1 = circle).",
+    ),
+    _raster_output(
+        "water_shape_factor", "water_shape_factor.tif",
+        "Shape factor (0-1) of the nearest water body; 1 when turned off.",
+    ),
+    _raster_output(
+        "water_cooling_distance", "water_cooling_distance.tif",
+        "Cooling distance (m) of the nearest water body.",
+    ),
+    _raster_output(
         "cc_water_park", "cc_water_park.tif",
         "Heat mitigation added by nearby water, decaying with distance from the"
         " water edge.",
@@ -198,7 +236,8 @@ MODEL_SPEC = spec.ModelSpec(
         "Runs the InVEST Urban Cooling model, then recomputes the heat"
         " mitigation index with a sigmoid (rather than hard-threshold) green"
         " area effect plus a water effect that decays with distance from the"
-        " water edge and grows with the logarithm of water body area. It"
+        " water edge, and whose strength and reach grow with the logarithm"
+        " of water body area. It"
         " then reruns the air temperature chain in a 'postprocessing'"
         " subfolder of the workspace."
     ),
@@ -209,8 +248,9 @@ MODEL_SPEC = spec.ModelSpec(
     input_field_order=[
         *UCM_SPEC.input_field_order,
         ["green_area_threshold_ha", "green_area_sigmoid_scale_ha"],
-        ["water_cooling_capacity", "water_area_cooling_distance"],
-        ["water_area_min_ha", "water_area_saturation_ha"],
+        ["water_cooling_capacity", "water_area_min_ha", "water_area_saturation_ha"],
+        ["water_area_cooling_distance", "water_area_cooling_distance_slope"],
+        ["water_shape_exponent"],
     ],
     inputs=_inputs,
     outputs=[*UCM_SPEC.outputs, *_postprocessed_outputs, *_new_outputs],

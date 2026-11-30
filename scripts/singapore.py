@@ -1,6 +1,7 @@
 """Run InVEST Urban Cooling Model and optional waterbody post-processing."""
 
 import logging
+import sys
 from pathlib import Path
 import yaml
 import geopandas as gpd
@@ -10,7 +11,10 @@ import nci_data_library
 from nci_data_library.models import UCM
 import data_extractor
 
-from src import waterbody_postprocessing
+# src/ is not a package: its modules import each other by name (e.g.
+# ``from model_spec import ...``), so put src/ itself on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import waterbody_postprocessing  # noqa: E402
 
 logging.basicConfig(
     level=logging.DEBUG,
@@ -110,6 +114,8 @@ for key in (
     "green_area_sigmoid_scale_ha",
     "water_cooling_capacity",
     "water_area_cooling_distance",
+    "water_area_cooling_distance_slope",
+    "water_shape_exponent",
     "water_area_min_ha",
     "water_area_saturation_ha",
 ):
