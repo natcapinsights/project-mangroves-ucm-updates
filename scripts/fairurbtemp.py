@@ -1,10 +1,30 @@
-"""Run InVEST Urban Cooling Model and optional waterbody post-processing."""
+"""Run the InVEST Urban Cooling Model and water-body post-processing for the FAIRUrbTemp cities.
 
+FAIRUrbTemp (Amini et al. 2025) holds street-level (2-4 m) air temperatures
+from 12 European urban networks, in the Station Exchange Format (SEF). Each
+city gets its own model run, over an AOI that covers its stations (the
+station extent, buffered, in the city's UTM zone). The comparison with the
+observations is in ``scripts/validate_fairurbtemp.py``.
+
+This module also reads the FAIRUrbTemp station locations and SEF files, for
+the validation script.
+
+Usage::
+
+    python scripts/fairurbtemp.py [configs/fairurbtemp.yml] [--cities Bern Zurich]
+"""
+
+import argparse
 import logging
+import re
 import sys
+import unicodedata
 from pathlib import Path
-import yaml
+
 import geopandas as gpd
+import numpy as np
+import pandas as pd
+from shapely.geometry import box
 
 import nci
 import nci_data_library
@@ -13,120 +33,376 @@ import data_extractor
 
 # src/ is not a package: its modules import each other by name (e.g.
 # ``from model_spec import ...``), so put src/ itself on the path.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+REPO_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_DIR / "src"))
+sys.path.insert(0, str(REPO_DIR / "scripts"))
 import waterbody_postprocessing  # noqa: E402
-
-logging.basicConfig(
-    level=logging.DEBUG,
-    format=nci.LOGGER_FORMAT,
+from madisonwi import (  # noqa: E402
+    POSTPROCESSING_KEYS,
+    biophysical_table_with_water,
+    load_config,
 )
+
 LOGGER = logging.getLogger(__name__)
 
+DEFAULT_CONFIG = REPO_DIR / "configs" / "fairurbtemp.yml"
+_HOURLY_FILE = re.compile(r"_AirTemp_hourly_UTC\.tsv$", re.IGNORECASE)
+_PLAUSIBLE_RANGE_C = (-50.0, 60.0)
 
-def download_ucm_data(data_folder: Path):
 
-    aoi_buffer_gpkg = data_folder / "aoi_3km-buffer.gpkg"
-    if not aoi_buffer_gpkg.exists():
-        # Download singapore administrative boundaries using geoBoundaries
-        aoi_gpkg = data_extractor.get_country_admin_boundaries_geoboundaries(
-            "singapore",
-            data_folder,
+# ----------------------------------------------------------------------
+# FAIRUrbTemp data
+# ----------------------------------------------------------------------
+def _nfc(text: str) -> str:
+    """Normalise to NFC: macOS file names are NFD, the metadata NFC."""
+    return unicodedata.normalize("NFC", str(text)).strip()
+
+
+def hourly_files(fair_folder: Path, city: str) -> dict[str, Path]:
+    """Find a city's hourly quality-controlled SEF files.
+
+    Most cities keep them in ``SEF_output/Hourly``; Ghent and Rennes keep
+    them in ``SEF_output/QC``. RAW folders are skipped.
+
+    Returns:
+        dict: station ID (from the file name, NFC) -> file path.
+    """
+    files = {}
+    for path in sorted((fair_folder / city / "SEF_output").rglob("*.tsv")):
+        if not _HOURLY_FILE.search(path.name):
+            continue
+        if any(part.lower() == "raw" for part in path.parts):
+            continue
+        station_id = _nfc(re.split(r"_AirTemp_", path.name, flags=re.IGNORECASE)[0])
+        files[station_id] = path
+    if not files:
+        raise FileNotFoundError(f"No hourly SEF files for {city} in {fair_folder}")
+    return files
+
+
+def read_sef_header(path: Path) -> tuple[dict, int]:
+    """Read an SEF file's header.
+
+    Returns:
+        tuple: the header (``ID``, ``Lat``, ``Lon``, ... -> str) and the
+        number of lines before the column header.
+    """
+    header = {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for n_header, line in enumerate(f):
+            if line.startswith("Year\t"):
+                return header, n_header
+            key, _, value = line.rstrip("\n").partition("\t")
+            header[key] = value.strip()
+    raise ValueError(f"{path} has no 'Year' column header")
+
+
+def read_sef(path: Path) -> tuple[dict, pd.DataFrame]:
+    """Read an SEF file.
+
+    Returns:
+        tuple: the header (see ``read_sef_header``) and the data, with
+        columns Year, Month, Day, Hour, Minute, Period, Value, Meta (all str).
+    """
+    header, n_header = read_sef_header(path)
+    data = pd.read_csv(
+        path, sep="\t", skiprows=n_header, dtype=str, keep_default_na=False
+    )
+    return header, data
+
+
+def read_stations(fair_folder: Path, city: str) -> pd.DataFrame:
+    """Read a city's station locations.
+
+    Coordinates come from the station metadata, which are more precise than
+    the SEF headers (2-3 decimals); the header is used for stations missing
+    from the metadata. A warning is logged when the metadata location does
+    not round to the header's.
+
+    Returns:
+        pandas.DataFrame: indexed by station ID, with ``latitude``,
+        ``longitude``, ``location_source`` and ``file``.
+    """
+    files = hourly_files(fair_folder, city)
+    meta_files = sorted(
+        (fair_folder / "_Final_Metadata" / city).glob("station_metadata_*.tsv")
+    )
+    if meta_files:
+        meta = pd.read_csv(meta_files[0], sep="\t", dtype={"station_id": str})
+        meta["station_id"] = meta["station_id"].map(_nfc)
+        meta = meta.drop_duplicates("station_id").set_index("station_id")
+    else:
+        LOGGER.warning("%s: no station metadata; using the SEF headers", city)
+        meta = pd.DataFrame(columns=["latitude", "longitude"])
+
+    rows = []
+    for station_id, path in files.items():
+        header, _ = read_sef_header(path)
+        header_lat, header_lon = _to_float(header.get("Lat")), _to_float(
+            header.get("Lon")
         )
+        if station_id in meta.index and pd.notna(meta.at[station_id, "latitude"]):
+            lat = float(meta.at[station_id, "latitude"])
+            lon = float(meta.at[station_id, "longitude"])
+            source = "metadata"
+            if not (
+                _rounds_to(lat, header.get("Lat"))
+                and _rounds_to(lon, header.get("Lon"))
+            ):
+                LOGGER.warning(
+                    "%s %s: metadata location (%.5f, %.5f) does not match the SEF"
+                    " header (%s, %s); using the metadata",
+                    city,
+                    station_id,
+                    lat,
+                    lon,
+                    header.get("Lat"),
+                    header.get("Lon"),
+                )
+        else:
+            lat, lon, source = header_lat, header_lon, "sef_header"
+            LOGGER.info(
+                "%s %s: not in the metadata; using the SEF header location",
+                city,
+                station_id,
+            )
+        rows.append(
+            {
+                "station_id": station_id,
+                "latitude": lat,
+                "longitude": lon,
+                "location_source": source,
+                "file": str(path),
+            }
+        )
+    stations = pd.DataFrame(rows).set_index("station_id")
+    missing = stations[["latitude", "longitude"]].isna().any(axis=1)
+    if missing.any():
+        LOGGER.warning(
+            "%s: no location for %s; dropped", city, list(stations.index[missing])
+        )
+    return stations[~missing]
 
-        # Buffer 3km
-        aoi_gdf = gpd.read_file(aoi_gpkg)
-        aoi_gdf["geometry"] = aoi_gdf.buffer(3000)
-        aoi_gdf.to_file(aoi_buffer_gpkg, driver="GPKG")
 
-    # Extract LULC Worldcover
+def read_hourly_temperatures(
+    stations: pd.DataFrame,
+    timezone: str,
+    months: list[int],
+    years: list[int] | None = None,
+) -> pd.DataFrame:
+    """Read the hourly temperatures of a city's stations.
+
+    Values flagged by the FAIRUrbTemp QC (a ``qc=...`` Meta entry; the files
+    keep the value) and values outside a plausible range are dropped. Months,
+    years and hours are in local clock time.
+
+    Args:
+        stations (pandas.DataFrame): output of ``read_stations``.
+        timezone (str): IANA time zone of the city, e.g. "Europe/Zurich".
+        months (list): months to keep.
+        years (list or None): years to keep; None keeps all.
+
+    Returns:
+        pandas.DataFrame: columns ``timestep`` (UTC, str), ``hour`` (local,
+        int), ``SID`` (str) and ``VALUE`` (float, degC), as used by
+        ``validate_madisonwi.station_anomalies``.
+    """
+    frames = []
+    n_flagged = 0
+    for station_id, path in stations["file"].items():
+        _, df = read_sef(Path(path))
+        value = pd.to_numeric(df["Value"].str.strip(), errors="coerce")
+        flagged = df["Meta"].str.contains("qc=", regex=False)
+        n_flagged += int((flagged & value.notna()).sum())
+        low, high = _PLAUSIBLE_RANGE_C
+        keep = value.notna() & ~flagged & (value > low) & (value < high)
+        df, value = df[keep], value[keep]
+        if df.empty:
+            continue
+        utc = pd.to_datetime(
+            df[["Year", "Month", "Day", "Hour", "Minute"]]
+            .astype(int)
+            .rename(columns=str.lower),
+            utc=True,
+        )
+        local = utc.dt.tz_convert(timezone)
+        keep = local.dt.month.isin(months)
+        if years:
+            keep &= local.dt.year.isin(years)
+        if not keep.any():
+            continue
+        frames.append(
+            pd.DataFrame(
+                {
+                    "timestep": utc[keep].dt.strftime("%Y-%m-%dT%H%M").to_numpy(),
+                    "hour": local[keep].dt.hour.to_numpy(),
+                    "SID": station_id,
+                    "VALUE": value[keep].astype(float).to_numpy(),
+                }
+            )
+        )
+    LOGGER.info("Dropped %d QC-flagged hourly values", n_flagged)
+    if not frames:
+        return pd.DataFrame(columns=["timestep", "hour", "SID", "VALUE"])
+    return pd.concat(frames, ignore_index=True)
+
+
+def _to_float(text) -> float:
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return np.nan
+
+
+def _rounds_to(value: float, text) -> bool:
+    """Whether ``value`` rounds to the decimal number written in ``text``.
+
+    True if ``text`` is missing, so stations without a header location are
+    not flagged.
+    """
+    header_value = _to_float(text)
+    if np.isnan(header_value):
+        return True
+    decimals = len(str(text).strip().partition(".")[2])
+    return abs(value - header_value) <= 0.5 * 10**-decimals + 1e-9
+
+
+# ----------------------------------------------------------------------
+# Model inputs and run
+# ----------------------------------------------------------------------
+def make_station_aoi(
+    stations: pd.DataFrame, aoi_path: Path, buffer_m: float, name: str
+) -> Path:
+    """Write an AOI covering the stations' bounding box plus a buffer.
+
+    The AOI is in the UTM zone of the stations. Kept if it already exists.
+    """
+    if aoi_path.exists():
+        return aoi_path
+    points = gpd.GeoSeries(
+        gpd.points_from_xy(stations["longitude"], stations["latitude"]),
+        crs="EPSG:4326",
+    )
+    points = points.to_crs(points.estimate_utm_crs())
+    aoi = gpd.GeoDataFrame(
+        {"name": [name]},
+        geometry=[box(*points.total_bounds).buffer(buffer_m, join_style="mitre")],
+        crs=points.crs,
+    )
+    aoi_path.parent.mkdir(parents=True, exist_ok=True)
+    aoi.to_file(aoi_path, driver="GPKG")
+    return aoi_path
+
+
+def city_folders(config: dict, city: str) -> tuple[Path, Path]:
+    """Return a city's (data folder, model workspace)."""
+    return Path(config["data_folder"]) / city, Path(config["target_folder"]) / city
+
+
+def build_ucm_args(config: dict, city: str) -> dict:
+    """Download a city's data and build the post-processing args.
+
+    Returns:
+        dict: args for ``waterbody_postprocessing.execute``.
+    """
+    data_folder, target_folder = city_folders(config, city)
+    data_folder.mkdir(parents=True, exist_ok=True)
+    vcfg = config["validation"]
+
+    stations = read_stations(Path(vcfg["data_folder"]), city)
+    aoi_vector_path = make_station_aoi(
+        stations,
+        data_folder / "aoi_stations_buffer.gpkg",
+        float(config.get("aoi_buffer_m", 3000)),
+        f"{city.lower()}_fairurbtemp_stations",
+    )
     lulc_raster_path = data_extractor.get_esa_worldcover(
-        aoi_buffer_gpkg,
-        "singapore",
+        aoi_vector_path,
+        city.lower(),
         data_folder,
+        year=int(config.get("esa_worldcover_year", 2021)),
+    )
+    biophysical_table_path = biophysical_table_with_water(
+        Path(config["biophysical_table_path"]),
+        data_folder,
+        config.get("water_lucodes", [80]),
     )
 
-    return aoi_buffer_gpkg, lulc_raster_path
+    ucm_input_args = {
+        "workspace_dir": str(target_folder),
+        "lulc": str(lulc_raster_path),
+        "aoi_vector_path": str(aoi_vector_path),
+        "bio-table": str(biophysical_table_path),
+        "t_ref": 0,  # placeholder, set from the temperature raster below
+        "uhi_max": 0,  # placeholder, set from the UHI raster below
+    }
+    ucm_args = nci_data_library.model_package_downloaders.get_model_data(
+        UCM,
+        aoi_vector_path,
+        data_folder,
+        model_args=ucm_input_args,
+    )
+
+    # t_ref and uhi_max from the downloaded rasters
+    ucm_args["t_ref"] = str(
+        nci_data_library.tools.get_raster_min(ucm_args["temperature_raster_path"])
+    )
+    ucm_args["uhi_max"] = str(
+        nci_data_library.tools.get_raster_max(ucm_args["uhi_magnitude_raster_path"])
+    )
+
+    # Fill gaps in ET0 (e.g. over water) with the nearest value
+    ref_et0_raster_path = Path(ucm_args["ref_eto_raster_path"])
+    interpolated_et0_raster = ref_et0_raster_path.with_stem(
+        f"{ref_et0_raster_path.stem}_interpolated_nearest"
+    )
+    if not interpolated_et0_raster.exists():
+        nci.raster.interpolate_raster(
+            ref_et0_raster_path,
+            interpolated_et0_raster,
+            aoi_vector_path=aoi_vector_path,
+            fill_value=0,
+            target_nodata=0,
+        )
+    ucm_args["ref_eto_raster_path"] = str(interpolated_et0_raster)
+
+    for key in POSTPROCESSING_KEYS:
+        if config.get(key) is not None:
+            ucm_args[key] = config[key]
+    return ucm_args
 
 
-# def main(config: str | Path) -> None:
+def run_city(config: dict, city: str) -> dict:
+    """Run the UCM and post-processing for one city.
 
-# TODO Delete
-# config = Path("configs/test.yml")
-config = Path("/Users/cnootenboom/repos/project-mangroves-ucm-updates/configs/test.yml")
-
-with open(config) as yaml_data_file:
-    args = yaml.load(yaml_data_file, Loader=yaml.FullLoader)
-
-# Workspace definition
-data_folder = Path(args["data_folder"])
-target_folder = Path(args["target_folder"])
-
-# Download data
-aoi_vector_path, lulc_raster_path = download_ucm_data(data_folder)
-
-#
-ucm_input_args = {
-    "workspace_dir": str(target_folder),
-    "lulc": str(lulc_raster_path),
-    "aoi_vector_path": str(aoi_vector_path),
-    "bio-table": str(args["biophysical_table_path"]),  # TODO
-    "t_ref": 0,  # NOTE This is a placeholder value for extracting from the raster below
-    "uhi_max": 0,  # NOTE This is a placeholder value for extracting from the raster below
-}
-ucm_args = nci_data_library.model_package_downloaders.get_model_data(
-    UCM,
-    aoi_vector_path,
-    data_folder,
-    model_args=ucm_input_args,
-)
-
-# Extract t_ref and uhi_max from the rasters
-ucm_args["t_ref"] = str(
-    nci_data_library.tools.get_raster_min(ucm_args["temperature_raster_path"])
-)
-ucm_args["uhi_max"] = str(
-    nci_data_library.tools.get_raster_max(ucm_args["uhi_magnitude_raster_path"])
-)
+    Returns:
+        dict: the merged UCM and post-processing file registry.
+    """
+    ucm_args = build_ucm_args(config, city)
+    LOGGER.info("%s: running the Urban Cooling Model and post-processing...", city)
+    file_registry = waterbody_postprocessing.execute(ucm_args)
+    LOGGER.info("%s: done. Workspace: %s", city, ucm_args["workspace_dir"])
+    return file_registry
 
 
-# Interpolate et0
-ref_et0_raster_path = Path(ucm_args["ref_eto_raster_path"])
-interpolated_et0_raster = ref_et0_raster_path.with_stem(
-    f"{ref_et0_raster_path.stem}_interpolated_nearest"
-)
-nci.raster.interpolate_raster(
-    ref_et0_raster_path,
-    interpolated_et0_raster,
-    aoi_vector_path=aoi_vector_path,
-    fill_value=0,
-    target_nodata=0,
-)
-ucm_args["ref_eto_raster_path"] = str(interpolated_et0_raster)
+def main(
+    config_path: str | Path = DEFAULT_CONFIG, cities: list[str] | None = None
+) -> dict:
+    """Run the UCM and post-processing for each city.
+
+    Returns:
+        dict: city -> file registry.
+    """
+    config = load_config(config_path)
+    return {city: run_city(config, city) for city in cities or list(config["cities"])}
 
 
-# TODO Create Albedo calculation from Copernicus
-
-# TODO Create LCZ overlay for LULC
-
-# Sigmoid green/water area post-processing args (all optional)
-for key in (
-    "green_area_threshold_ha",
-    "green_area_sigmoid_scale_ha",
-    "water_cooling_capacity",
-    "water_area_cooling_distance",
-    "water_area_cooling_distance_slope",
-    "water_shape_exponent",
-    "water_area_min_ha",
-    "water_area_saturation_ha",
-):
-    if args.get(key) is not None:
-        ucm_args[key] = args[key]
-
-# Run the Urban Cooling Model and post-processing
-LOGGER.info("Running the Urban Cooling Model...")
-file_registry = waterbody_postprocessing.execute(ucm_args)
-LOGGER.info("Workflow completed. Outputs: %s", file_registry)
-
-
-# if __name__ == "__main__":
-#     main(config="configs/test.yml")
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format=nci.LOGGER_FORMAT)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("config", nargs="?", default=DEFAULT_CONFIG)
+    parser.add_argument(
+        "--cities", nargs="+", help="cities to run (default: all in the config)"
+    )
+    args = parser.parse_args()
+    main(args.config, args.cities)

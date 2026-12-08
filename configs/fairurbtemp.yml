@@ -1,0 +1,76 @@
+# FAIRUrbTemp runs of the UCM water-body extension (scripts/fairurbtemp.py),
+# and their validation against street-level air temperatures
+# (scripts/validate_fairurbtemp.py).
+#
+# Each city gets its own workspace: <target_folder>/<city> and
+# <data_folder>/<city>.
+
+# Workspace
+target_folder: /Users/cnootenboom/Documents/Projects/Mangroves/Workspace/ucm_fairurbtemp/invest
+data_folder: /Users/cnootenboom/Documents/Projects/Mangroves/Workspace/ucm_fairurbtemp/data
+
+# AOI: each city's station extent, buffered (m), in the city's UTM zone
+aoi_buffer_m: 3000
+esa_worldcover_year: 2021
+
+# Basic InVEST Inputs
+biophysical_table_path: /Users/cnootenboom/Documents/Projects/Mangroves/Data/ucm_esa_worldcover_EU.csv
+# Only used if the biophysical table has no 'water_area' column
+water_lucodes: [80]
+
+# Sigmoid green/water area post-processing inputs (see configs/test.yml)
+green_area_threshold_ha: 2.0
+green_area_sigmoid_scale_ha: 0.5
+water_cooling_capacity: 0.95
+water_area_min_ha: 0.03
+water_area_saturation_ha: 1000
+water_area_cooling_distance: 180
+water_area_cooling_distance_slope: 60
+water_shape_exponent: 0
+
+# Validation against FAIRUrbTemp (Amini et al. 2025; CC-BY). The hourly
+# quality-controlled SEF files are used; values flagged by the QC
+# (a 'qc=...' Meta entry) are dropped.
+validation:
+  data_folder: /Users/cnootenboom/Documents/Projects/Mangroves/Data/Validation Data/FAIRUrbTemp
+  # Default months and years for every city; a city can override them.
+  # years: null uses every year in the city's files.
+  months: [6, 7, 8]
+  years: null
+  # Time-of-day windows, [start hour, end hour) in local clock time
+  periods:
+    day: [12, 17]
+    night: [0, 5]
+    all: [0, 24]
+  # A station is kept for a period only if it reports in at least this
+  # fraction of that period's time steps
+  min_coverage: 0.5
+  # Radius (m) of the disk over which model rasters are averaged at each
+  # station; 0 samples the station's pixel only
+  sample_radius_m: 0
+  # Stations within this distance (m) of water are also scored on their own
+  near_water_m: 500
+  # Stock UCM vs extension: bootstrap resamples (and seed) for the 95% CI of
+  # the change in Pearson r
+  bootstrap_samples: 4000
+  bootstrap_seed: 42
+  # Upper edges (m) of the distance-to-water bands; a last band is added
+  # beyond the final edge
+  distance_bands_m: [50, 150, 300, 500, 1000]
+
+# Cities: folder name in the FAIRUrbTemp data -> settings. 'timezone' sets
+# the local clock time used for the periods; 'months' and 'years' override
+# the defaults above.
+cities:
+  Amsterdam: { timezone: Europe/Amsterdam }
+  Basel: { timezone: Europe/Zurich }
+  Berlin: { timezone: Europe/Berlin }
+  Bern: { timezone: Europe/Zurich }
+  Biel: { timezone: Europe/Zurich }
+  Birmingham: { timezone: Europe/London }
+  Freiburg: { timezone: Europe/Berlin }
+  Ghent: { timezone: Europe/Brussels }
+  NoviSad: { timezone: Europe/Belgrade }
+  Rennes: { timezone: Europe/Paris }
+  Turku: { timezone: Europe/Helsinki }
+  Zurich: { timezone: Europe/Zurich }

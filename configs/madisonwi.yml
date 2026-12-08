@@ -1,0 +1,51 @@
+# Madison, WI run of the UCM water-body extension, and its validation against
+# the WSC air temperature network (scripts/madisonwi.py,
+# scripts/validate_madisonwi.py).
+
+# Workspace
+target_folder: /Users/cnootenboom/Documents/Projects/Mangroves/Workspace/ucm_madisonwi/invest
+data_folder: /Users/cnootenboom/Documents/Projects/Mangroves/Workspace/ucm_madisonwi/data
+
+# AOI: the WSC station extent, buffered (m), in this projected CRS
+aoi_buffer_m: 3000
+aoi_crs: EPSG:32616  # WGS 84 / UTM zone 16N
+esa_worldcover_year: 2021
+
+# Basic InVEST Inputs
+biophysical_table_path: /Users/cnootenboom/Documents/Projects/Mangroves/Data/ucm_esa_worldcover.csv
+# If the biophysical table has no 'water_area' column, a copy with one is
+# written to data_folder, with water_area = 1 for these lucodes
+# (80 = ESA WorldCover permanent water bodies).
+water_lucodes: [80]
+
+# Sigmoid green/water area post-processing inputs (see configs/test.yml)
+green_area_threshold_ha: 2.0
+green_area_sigmoid_scale_ha: 0.5
+water_cooling_capacity: 0.95
+water_area_min_ha: 0.03
+water_area_saturation_ha: 1000
+water_area_cooling_distance: 180
+water_area_cooling_distance_slope: 60
+water_shape_exponent: 0
+
+# Validation against the WSC network (Schatz, Ziter, Kucharik & Berg;
+# doi:10.6073/pasta/c081cf30530984ef2a96c3202655ab9f)
+validation:
+  data_folder: /Users/cnootenboom/Documents/Projects/Mangroves/Data/Validation Data/MadisonWI
+  # Years of observations to use. The 2024 and 2025 files stop at the
+  # 1,048,576-row Excel limit (about 30 of 151 stations), so are left out.
+  years: [2019, 2020, 2021, 2022, 2023]
+  months: [6, 7, 8]
+  # Time-of-day windows, [start hour, end hour) in Central Standard Time
+  periods:
+    day: [12, 17]
+    night: [0, 5]
+    all: [0, 24]
+  # A station is kept for a period only if it reports in at least this
+  # fraction of that period's time steps
+  min_coverage: 0.5
+  # Radius (m) of the disk over which model rasters are averaged at each
+  # station; 0 samples the station's pixel only
+  sample_radius_m: 0
+  # Stations within this distance (m) of water are also scored on their own
+  near_water_m: 500
