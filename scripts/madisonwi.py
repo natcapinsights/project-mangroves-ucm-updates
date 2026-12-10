@@ -151,15 +151,15 @@ def build_ucm_args(config: dict) -> dict:
         aoi_vector_path,
         data_folder,
         model_args=ucm_input_args,
-    )
+    ) # TODO Update to new data library method
 
     # t_ref and uhi_max from the downloaded rasters
     ucm_args["t_ref"] = str(
         nci_data_library.tools.get_raster_min(ucm_args["temperature_raster_path"])
-    )
+    ) # TODO Update to new data library method
     ucm_args["uhi_max"] = str(
         nci_data_library.tools.get_raster_max(ucm_args["uhi_magnitude_raster_path"])
-    )
+    ) # TODO Update to new data library method
 
     # Fill gaps in ET0 (e.g. over water) with the nearest value
     ref_et0_raster_path = Path(ucm_args["ref_eto_raster_path"])

@@ -397,7 +397,7 @@ def build_ucm_args(config: dict, city: str, scenario: str) -> dict:
         data_folder,
         data_index_keys=scfg.get("data_index_keys") or None,
         model_args=ucm_input_args,
-    )
+    )  # TODO Update to new data library method
 
     # t_ref and uhi_max from the downloaded rasters
     ucm_args["t_ref"] = str(

@@ -78,15 +78,15 @@ ucm_args = nci_data_library.model_package_downloaders.get_model_data(
     aoi_vector_path,
     data_folder,
     model_args=ucm_input_args,
-)
+) # TODO Update to new data library method
 
 # Extract t_ref and uhi_max from the rasters
 ucm_args["t_ref"] = str(
     nci_data_library.tools.get_raster_min(ucm_args["temperature_raster_path"])
-)
+) # TODO Update to new data library method
 ucm_args["uhi_max"] = str(
     nci_data_library.tools.get_raster_max(ucm_args["uhi_magnitude_raster_path"])
-)
+) # TODO Update to new data library method
 
 
 # Interpolate et0
