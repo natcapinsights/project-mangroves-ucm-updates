@@ -4,20 +4,25 @@ Record of how the InVEST Urban Cooling Model (UCM) and its water-body
 extension are compared with the FAIRUrbTemp street-level air temperatures, and
 the adaptations made for each city.
 
-**Status (2026-12-08):** all 12 cities have been run with the default
-settings and `water_cooling_capacity` lowered from 0.95 to 0.7. The results
-are in [results_fairurbtemp.md](results_fairurbtemp.md).
+**Status (2026-12-08):** all 12 cities have been run with both scenarios
+(see [Day and night scenarios](#day-and-night-scenarios)): the `day`
+scenario with `water_cooling_capacity` 0.95, and the `night` scenario with
+building intensity and `water_cooling_capacity` −0.1. The results are in
+[results_fairurbtemp.md](results_fairurbtemp.md). An earlier day-only run
+at 0.7 is no longer reported there.
 
 | File | Role |
 | --- | --- |
 | [scripts/fairurbtemp.py](../scripts/fairurbtemp.py) | Reads the FAIRUrbTemp stations and SEF files; builds each city's UCM inputs and runs the model |
 | [scripts/validate_fairurbtemp.py](../scripts/validate_fairurbtemp.py) | Scores the model against the observations, per city and pooled |
-| [configs/fairurbtemp.yml](../configs/fairurbtemp.yml) | Workspaces, model and post-processing settings, validation settings, per-city time zones |
+| [configs/fairurbtemp.yml](../configs/fairurbtemp.yml) | Workspaces, day and night scenarios (UCM args, datasets, post-processing settings), validation settings, per-city time zones |
 
 ```text
-python scripts/validate_fairurbtemp.py                         # run every city, then score
-python scripts/validate_fairurbtemp.py --cities Bern Zurich    # a subset
+python scripts/validate_fairurbtemp.py                         # run every city and scenario, then score
+python scripts/validate_fairurbtemp.py --cities Bern Zurich    # a subset of cities
+python scripts/validate_fairurbtemp.py --scenarios night       # one scenario
 python scripts/validate_fairurbtemp.py --skip-run              # re-score existing model outputs
+python scripts/fairurbtemp.py --scenarios night                # run the model only
 ```
 
 The model run needs the `NCI_COOKBOOK_ENDPOINT`, `NCI_COOKBOOK_ACCESS_KEY` and
@@ -35,6 +40,42 @@ Each city folder has `SEF_output/` with `RAW`, `QC` (native interval, 1 to 30
 minutes), `Hourly`, `DailyMax` and `DailyMin`. Station locations are in
 `_Final_Metadata/<city>/station_metadata_<city>.tsv`. All times are UTC.
 
+## Day and night scenarios
+
+The UCM gives one map with no time of day, but the observations show that
+the drivers differ: by day, shade and evapotranspiration matter and water
+cools; at night, built-up mass releases heat and water is warmer than its
+surroundings. Each city is therefore run once per scenario, set in the
+`scenarios` block of the config, into `<target_folder>/<city>/<scenario>`.
+Downloads in `<data_folder>/<city>` are shared.
+
+| | `day` | `night` |
+| --- | --- | --- |
+| Scored against (`validation_periods`) | day, all hours | night, all hours |
+| UCM `cc_method` | `factors`: shade 0.6, albedo 0.2, ET 0.2 | `intensity`: CC = 1 − `building_intensity` |
+| UHI magnitude (`data_index_keys`) | YCEO summer daytime 2018 | YCEO summer night-time 2018 |
+| Reference temperature | WorldClim August mean (no night-time product) | same |
+| `t_ref`, `uhi_max` | min, max of their rasters over the AOI | same |
+| `water_cooling_capacity` | 0.7 (cooling) | −0.1 (warming; to be tuned) |
+
+Each scenario has its own `ucm_args` (any InVEST UCM arg), `postprocessing`
+args, `data_index_keys`, `t_ref` and `uhi_max` (`min`, `median`, `mean`,
+`max` or a number) and, optionally, its own `biophysical_table_path`. The
+args of each run, including the `t_ref` and `uhi_max` used, are saved in
+`<workspace>/run_args.yml`.
+
+Notes for the night scenario:
+
+- **Negative water capacity.** A negative `water_cooling_capacity` lowers HM
+  near water, so water warms its surroundings. HM is no longer floored at 0,
+  so built-up pixels (CC = 0) can warm too, above `t_ref + uhi_max`. On
+  Ghent's inputs, −0.1 raises `T_air` by up to 0.14 °C near water.
+- **Building intensity.** In `ucm_esa_worldcover_EU.csv`, `building_intensity`
+  is 1 for built-up and 0 for every other class, so CC is 0 or 1. Water,
+  trees, grass and cropland all count as fully cool at night. A night-time
+  biophysical table could grade it, e.g. give water a non-zero intensity
+  (heat storage) or bare ground and cropland intermediate values.
+
 ## Method
 
 The UCM produces one temperature map, not a time series, and its absolute
@@ -49,7 +90,8 @@ and reuses its functions.
    table `ucm_esa_worldcover_EU.csv` (it already has a `water_area` column:
    water and wetland = 1). `t_ref`, `uhi_max` and ET0 come from
    `nci_data_library`, as for Madison; ET0 gaps are filled with the nearest
-   value. The water-body post-processing uses the README defaults.
+   value. The UCM and post-processing settings come from the scenario
+   (see [Day and night scenarios](#day-and-night-scenarios)).
 2. **Observations.** The hourly QC files are read. Hourly time stamps are
    converted from UTC to local clock time with each city's time zone.
    By default the months are June–August and every available year is used.
@@ -84,16 +126,22 @@ and reuses its functions.
 
 ### Outputs
 
-Per city, in `<target_folder>/<city>/validation/`: `station_values.csv`,
-`metrics.csv`, `scatter_<period>.png` (points coloured by the WorldCover class
-at the station), `residual_vs_water_<period>.png` and
-`absolute_metrics.csv`.
+Every table has a `scenario` column.
 
-All cities, in `<target_folder>/validation/`: `metrics.csv` (every city plus
-`city = pooled`), `station_values.csv`, `lulc_class_means.csv` (mean centred
-anomaly by WorldCover class), `summary_pearson_r.png`,
+Per city and scenario, in `<target_folder>/<city>/<scenario>/validation/`:
+`station_values.csv`, `metrics.csv`, `absolute_metrics.csv`,
+`scatter_<period>.png` (points coloured by the WorldCover class at the
+station) and `residual_vs_water_<period>.png`, for the scenario's periods.
+
+All cities, per scenario, in `<target_folder>/validation/<scenario>/`:
+`metrics.csv` (every city plus `city = pooled`), `lulc_class_means.csv`
+(mean centred anomaly by WorldCover class), `summary_pearson_r.png`,
 `delta_r_bootstrap.csv`, `anomaly_by_water_distance.csv` and `.png`,
 `absolute_metrics.csv` and `absolute_city_means.png`.
+
+Every scenario together, in `<target_folder>/validation/`:
+`station_values.csv`, `metrics.csv`, `delta_r_bootstrap.csv` and
+`absolute_metrics.csv`.
 
 ## Adaptations for the dataset
 

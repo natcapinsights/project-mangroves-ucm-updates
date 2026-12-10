@@ -16,13 +16,13 @@ kept for comparison.
 | [src/model_spec.py](src/model_spec.py) | InVEST `MODEL_SPEC` that extends the UCM spec with the new inputs and outputs |
 | [scripts/singapore.py](scripts/singapore.py) | Singapore workflow: downloads data, prepares UCM inputs, calls `execute` |
 | [scripts/madisonwi.py](scripts/madisonwi.py) | Madison, WI workflow: downloads data, prepares UCM inputs, calls `execute` , compares to temperature data |
-| [scripts/fairurbtemp.py](scripts/fairurbtemp.py) | FAIRUrbTemp workflow for 12 European cities: reads the station data, downloads data, prepares UCM inputs, calls `execute` per city |
-| [scripts/validate_fairurbtemp.py](scripts/validate_fairurbtemp.py) | Scores the stock UCM and the extension against FAIRUrbTemp street-level air temperatures, per city and pooled |
+| [scripts/fairurbtemp.py](scripts/fairurbtemp.py) | FAIRUrbTemp workflow for 12 European cities: reads the station data, downloads data, prepares UCM inputs, calls `execute` per city and scenario (daytime: shade/albedo/ET cooling capacity; night-time: building intensity) |
+| [scripts/validate_fairurbtemp.py](scripts/validate_fairurbtemp.py) | Scores the stock UCM and the extension against FAIRUrbTemp street-level air temperatures, per city, scenario and pooled |
 | [configs/test.yml](configs/test.yml) | Workflow configuration, including the post-processing settings |
 | [docs/validation_madisonwi.md](docs/validation_madisonwi.md) | Record of the Madison, WI validation: method and dataset adaptations |
 | [docs/validation_fairurbtemp.md](docs/validation_fairurbtemp.md) | Record of the FAIRUrbTemp validation: method, per-city adaptations, data years, land cover alternatives |
 | [docs/results_fairurbtemp.md](docs/results_fairurbtemp.md) | FAIRUrbTemp results: stock UCM vs water-body extension, per city and pooled |
-| [configs/fairurbtemp.yml](configs/fairurbtemp.yml) | FAIRUrbTemp configuration: workspaces, post-processing settings, validation settings and per-city time zones |
+| [configs/fairurbtemp.yml](configs/fairurbtemp.yml) | FAIRUrbTemp configuration: workspaces, day and night scenarios (UCM args, datasets, post-processing settings), validation settings and per-city time zones |
 
 ## Method
 

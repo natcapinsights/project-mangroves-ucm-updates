@@ -5,7 +5,9 @@
 # Each city gets its own workspace: <target_folder>/<city> and
 # <data_folder>/<city>.
 
-# Workspace
+# Workspace. Each city and scenario gets its own model workspace,
+# <target_folder>/<city>/<scenario>; downloads go to <data_folder>/<city>
+# and are shared by the scenarios.
 target_folder: /Users/cnootenboom/Documents/Projects/Mangroves/Workspace/ucm_fairurbtemp/invest
 data_folder: /Users/cnootenboom/Documents/Projects/Mangroves/Workspace/ucm_fairurbtemp/data
 
@@ -13,20 +15,72 @@ data_folder: /Users/cnootenboom/Documents/Projects/Mangroves/Workspace/ucm_fairu
 aoi_buffer_m: 3000
 esa_worldcover_year: 2021
 
-# Basic InVEST Inputs
+# Biophysical table, for every scenario unless a scenario sets its own.
+# It needs 'building_intensity' for cc_method 'intensity'.
 biophysical_table_path: /Users/cnootenboom/Documents/Projects/Mangroves/Data/ucm_esa_worldcover_EU.csv
 # Only used if the biophysical table has no 'water_area' column
 water_lucodes: [80]
 
-# Sigmoid green/water area post-processing inputs (see configs/test.yml)
-green_area_threshold_ha: 2.0
-green_area_sigmoid_scale_ha: 0.5
-water_cooling_capacity: 0.95
-water_area_min_ha: 0.03
-water_area_saturation_ha: 1000
-water_area_cooling_distance: 180
-water_area_cooling_distance_slope: 60
-water_shape_exponent: 0
+# Scenarios: one UCM + water-body post-processing run per city and scenario.
+#
+#   validation_periods  periods (from validation.periods below) the run is
+#                       scored against
+#   data_index_keys     NCI data library datasets, by data type
+#   t_ref, uhi_max      how each is taken from its raster over the AOI: min,
+#                       median, mean or max, or a number (degC)
+#   ucm_args            InVEST Urban Cooling Model args
+#   postprocessing      water-body post-processing args (src/model_spec.py)
+#   biophysical_table_path  (optional) overrides the shared table
+scenarios:
+  day:
+    validation_periods: [day, all]
+    data_index_keys:
+      temperature: temperature_worldclim-2.1-08
+      uhi-magnitude: uhi-magnitude_yceo-v4-summer-daytime-2018
+    t_ref: min
+    uhi_max: max
+    ucm_args:
+      cc_method: factors # shade, albedo and evapotranspiration
+      cc_weight_shade: 0.6
+      cc_weight_albedo: 0.2
+      cc_weight_eti: 0.2
+      green_area_cooling_distance: 200
+      t_air_average_radius: 450
+    postprocessing:
+      green_area_threshold_ha: 2.0
+      green_area_sigmoid_scale_ha: 0.5
+      water_cooling_capacity: 0.95
+      water_area_min_ha: 0.03
+      water_area_saturation_ha: 1000
+      water_area_cooling_distance: 180
+      water_area_cooling_distance_slope: 60
+      water_shape_exponent: 0
+
+  night:
+    validation_periods: [night, all]
+    data_index_keys:
+      temperature: temperature_worldclim-2.1-08 # WorldClim has monthly means only
+      uhi-magnitude: uhi-magnitude_yceo-v4-summer-nighttime-2018
+    t_ref: min
+    uhi_max: max
+    ucm_args:
+      # CC = 1 - building_intensity, from the biophysical table
+      cc_method: intensity
+      green_area_cooling_distance: 200
+      t_air_average_radius: 450
+    postprocessing:
+      green_area_threshold_ha: 2.0
+      green_area_sigmoid_scale_ha: 0.5
+      # Negative values make water warm its surroundings: HM is lowered, so
+      # T_air rises. HM may then fall below 0, i.e. T_air above
+      # t_ref + uhi_max. Observed night anomalies are about +0.25 degC within
+      # 500 m of water.
+      water_cooling_capacity: -0.1
+      water_area_min_ha: 0.03
+      water_area_saturation_ha: 1000
+      water_area_cooling_distance: 180
+      water_area_cooling_distance_slope: 60
+      water_shape_exponent: 0
 
 # Validation against FAIRUrbTemp (Amini et al. 2025; CC-BY). The hourly
 # quality-controlled SEF files are used; values flagged by the QC

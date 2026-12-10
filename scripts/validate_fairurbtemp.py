@@ -5,8 +5,15 @@ temperatures with FAIRUrbTemp (Amini et al. 2025): street-level (2-4 m) air
 temperatures from 12 European urban networks, quality controlled and
 aggregated to hourly values. Values flagged by the QC are dropped.
 
+Each city is run once per scenario in the config's ``scenarios`` block
+(``day`` and ``night`` by default; see ``scripts/fairurbtemp.py``), and each
+scenario is scored against its own ``validation_periods``: by default the
+daytime run (``cc_method`` 'factors') against the day and all-hours
+observations, and the night-time run (``cc_method`` 'intensity') against the
+night and all-hours observations. The observations are read once per city.
+
 The method is the one in ``scripts/validate_madisonwi.py``, applied to each
-city on its own:
+city and scenario on its own:
 
 1. **Observed anomaly.** For each hour in the chosen months (and years) and
    time-of-day period (local clock time), each station's temperature minus
@@ -42,30 +49,32 @@ period, without removing any mean: bias (model - observed), MAE, RMSE, the
 RMSE left once the bias is removed, Pearson r and slope. Per city, pooled
 over every station, and over the city means (one point per city, so it
 tests whether the model gets the differences between cities). The model's
-level is set by ``t_ref`` (the lowest WorldClim August mean temperature in
-the AOI, a 1970-2000 climatology of the 24-hour mean) plus up to
-``uhi_max`` (the highest summer daytime UHI magnitude, 2018), so both are
-recorded per city, with the median WorldClim temperature in the AOI
-(``t_ref_median``) for comparison.
+level is set by ``t_ref`` plus up to ``uhi_max`` (by default the lowest
+WorldClim August mean temperature in the AOI, and the highest summer UHI
+magnitude of 2018, daytime or night-time by scenario). Both are recorded
+per city and scenario, from the run's ``run_args.yml``, with the median of
+the temperature raster in the AOI (``t_ref_median``) for comparison.
 
-Outputs:
+Outputs (every table has a ``scenario`` column):
 
-* ``<target_folder>/<city>/validation/``: ``station_values.csv``,
-  ``metrics.csv``, ``scatter_<period>.png`` and
+* ``<target_folder>/<city>/<scenario>/validation/``: ``station_values.csv``,
+  ``metrics.csv``, ``absolute_metrics.csv``, ``scatter_<period>.png`` and
   ``residual_vs_water_<period>.png``, as for Madison. Points are coloured by
   the LULC class at the station.
-* ``<target_folder>/validation/``: ``metrics.csv`` (every city and the pooled
-  scores), ``station_values.csv`` (every city), ``lulc_class_means.csv``,
-  ``summary_pearson_r.png``, ``delta_r_bootstrap.csv``,
-  ``anomaly_by_water_distance.csv``, ``anomaly_by_water_distance.png``,
-  ``absolute_metrics.csv`` and ``absolute_city_means.png``. Each city's
-  folder also gets its ``absolute_metrics.csv``.
+* ``<target_folder>/validation/<scenario>/``: ``metrics.csv`` (every city
+  and the pooled scores), ``lulc_class_means.csv``, ``summary_pearson_r.png``,
+  ``delta_r_bootstrap.csv``, ``anomaly_by_water_distance.csv`` and ``.png``,
+  ``absolute_metrics.csv`` and ``absolute_city_means.png``.
+* ``<target_folder>/validation/``: ``station_values.csv``, ``metrics.csv``,
+  ``delta_r_bootstrap.csv`` and ``absolute_metrics.csv`` for every scenario
+  together.
 
 Usage::
 
-    python scripts/validate_fairurbtemp.py [configs/fairurbtemp.yml] [--cities Bern Zurich] [--skip-run]
+    python scripts/validate_fairurbtemp.py [configs/fairurbtemp.yml] [--cities Bern Zurich] [--scenarios night] [--skip-run]
 
-``--skip-run`` reuses the model outputs already in each city's workspace.
+``--skip-run`` reuses the model outputs already in each city's scenario
+workspaces.
 """
 
 import argparse
@@ -87,9 +96,6 @@ sys.path.insert(0, str(REPO_DIR / "scripts"))
 from natcap.invest.file_registry import FileRegistry  # noqa: E402
 
 import fairurbtemp  # noqa: E402
-import nci_data_library.tools  # noqa: E402
-import pygeoprocessing  # noqa: E402
-import yaml  # noqa: E402
 from model_spec import MODEL_SPEC  # noqa: E402
 from validate_madisonwi import (  # noqa: E402
     DIAGNOSTIC_OUTPUTS,
@@ -136,11 +142,11 @@ GRID = "#e7e7e7"
 # ----------------------------------------------------------------------
 # Model outputs
 # ----------------------------------------------------------------------
-def model_registry(config: dict, city: str, skip_run: bool) -> dict:
-    """Run a city's model, or find the outputs of an earlier run."""
+def model_registry(config: dict, city: str, scenario: str, skip_run: bool) -> dict:
+    """Run a city's model for a scenario, or find the outputs of an earlier run."""
     if not skip_run:
-        return fairurbtemp.run_city(config, city)
-    _, workspace = fairurbtemp.city_folders(config, city)
+        return fairurbtemp.run_city(config, city, scenario)
+    _, workspace = fairurbtemp.city_folders(config, city, scenario)
     registry = FileRegistry(MODEL_SPEC.outputs, str(workspace), config.get("results_suffix") or "")
     missing = [rid for rid in MODEL_OUTPUTS.values() if not Path(registry[rid]).exists()]
     if missing:
@@ -154,6 +160,10 @@ def model_registry(config: dict, city: str, skip_run: bool) -> dict:
 # ----------------------------------------------------------------------
 # Plots
 # ----------------------------------------------------------------------
+def _scenario_note(scenario: str) -> str:
+    return f", {scenario} model" if scenario else ""
+
+
 def _style(ax) -> None:
     ax.grid(color=GRID, lw=0.6)
     ax.set_axisbelow(True)
@@ -196,7 +206,7 @@ def plot_scatter(table: pd.DataFrame, city: str, period: str, path: Path) -> Non
         ax.set_title(f"{label}: r = {r:.2f}, slope = {slope:.2f}, n = {len(sub)}", fontsize=9)
         ax.set_xlim(-lim, lim)
     axes[0, 0].legend(fontsize=7, ncol=2, frameon=False)
-    fig.suptitle(f"{city} FAIRUrbTemp stations, period '{period}'")
+    fig.suptitle(f"FAIRUrbTemp stations, {city}, period '{period}'")
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -227,7 +237,7 @@ def plot_residual_vs_water(table: pd.DataFrame, city: str, period: str, path: Pa
 
 
 def plot_water_distance(table: pd.DataFrame, periods: list[str], bands_m: list[float],
-                        path: Path) -> None:
+                        path: Path, scenario: str = "") -> None:
     """Observed (per period) and modelled T_air anomaly by distance to water.
 
     Uses the stations with an observation in every period, so each line is
@@ -261,13 +271,15 @@ def plot_water_distance(table: pd.DataFrame, periods: list[str], bands_m: list[f
     ax.set_xlabel("distance from station to nearest water")
     ax.legend(frameon=False, fontsize=8, loc="upper right")
     ax.set_title(f"Anomaly by distance to water, {len(sub)} stations"
-                 " (each city centred on its own mean)", fontsize=10)
+                 f" (each city centred on its own mean){_scenario_note(scenario)}",
+                 fontsize=10)
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
 
 
-def plot_summary(metrics: pd.DataFrame, periods: list[str], path: Path) -> None:
+def plot_summary(metrics: pd.DataFrame, periods: list[str], path: Path,
+                 scenario: str = "") -> None:
     """Pearson r of T_air per city, stock UCM vs extension, one panel per period."""
     sub = metrics[(metrics["stations"] == "all")
                   & metrics["model"].isin(["stock_t_air", "water_t_air"])]
@@ -296,8 +308,8 @@ def plot_summary(metrics: pd.DataFrame, periods: list[str], path: Path) -> None:
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(handles, labels, frameon=False, fontsize=9, ncol=2,
                loc="upper center", bbox_to_anchor=(0.5, 0.93))
-    fig.suptitle("Spatial skill of T_air per FAIRUrbTemp city"
-                 " (pooled: every city, each centred on its own mean)", fontsize=11)
+    fig.suptitle(f"Spatial skill of T_air per FAIRUrbTemp city{_scenario_note(scenario)}\n"
+                 "(pooled: every city, each centred on its own mean)", fontsize=11)
     fig.tight_layout(rect=(0, 0, 1, 0.86))
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -306,36 +318,81 @@ def plot_summary(metrics: pd.DataFrame, periods: list[str], path: Path) -> None:
 # ----------------------------------------------------------------------
 # Per city
 # ----------------------------------------------------------------------
-def validate_city(config: dict, city: str, skip_run: bool) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Run (or reuse) a city's model and score it.
+def scenario_periods(config: dict, scenario: str) -> list[str]:
+    """The observed periods a scenario is scored against."""
+    periods = list(config["validation"]["periods"])
+    chosen = config["scenarios"][scenario].get("validation_periods") or periods
+    unknown = sorted(set(chosen) - set(periods))
+    if unknown:
+        raise ValueError(f"Scenario {scenario!r}: validation_periods {unknown} are not in"
+                         f" validation.periods {periods}")
+    return list(chosen)
 
-    Returns:
-        tuple: the city's station table and metrics table.
-    """
+
+def read_observations(config: dict, city: str) -> pd.DataFrame:
+    """A city's stations, with their observed anomaly, mean temperature and
+    coverage for every period in ``validation.periods``."""
     vcfg = config["validation"]
     city_cfg = config["cities"][city] or {}
     months = city_cfg.get("months", vcfg["months"])
     years = city_cfg.get("years", vcfg.get("years"))
-    periods = vcfg["periods"]
-    _, workspace = fairurbtemp.city_folders(config, city)
-    out_dir = workspace / "validation"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    registry = model_registry(config, city, skip_run)
-
-    # Observations
     table = fairurbtemp.read_stations(Path(vcfg["data_folder"]), city)
     LOGGER.info("%s: reading %d stations' hourly temperatures...", city, len(table))
     obs = fairurbtemp.read_hourly_temperatures(table, city_cfg["timezone"], months, years)
     if obs.empty:
         raise ValueError(f"{city}: no observations in months {months}, years {years}")
     table["years_used"] = ",".join(sorted(obs["timestep"].str[:4].unique()))
-    for period, hours in periods.items():
+    for period, hours in vcfg["periods"].items():
         anomalies = station_anomalies(obs, tuple(hours), vcfg["min_coverage"])
         table[f"obs_anomaly_{period}"] = anomalies["anomaly"]
         table[f"obs_mean_{period}"] = anomalies["mean_temp"]
         table[f"obs_coverage_{period}"] = anomalies["coverage"]
-    del obs
+    return table.drop(columns="file")
+
+
+def validate_city(config: dict, city: str, scenarios: list[str],
+                  skip_run: bool) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """Run (or reuse) a city's model for each scenario and score it.
+
+    Scenarios that fail are logged and skipped.
+
+    Returns:
+        tuple: the city's station table and metrics table (every scenario,
+        with a ``scenario`` column), and {scenario: error} for the failures.
+    """
+    observations = read_observations(config, city)
+    tables, metrics, failed = [], [], {}
+    for scenario in scenarios:
+        try:
+            table, scenario_metrics = validate_city_scenario(
+                config, city, scenario, observations, skip_run)
+        except Exception as error:  # keep going with the other scenarios
+            LOGGER.exception("%s, %s failed", city, scenario)
+            failed[scenario] = repr(error)
+            continue
+        tables.append(table)
+        metrics.append(scenario_metrics)
+    if not tables:
+        raise RuntimeError(f"{city}: every scenario failed: {failed}")
+    return pd.concat(tables), pd.concat(metrics, ignore_index=True), failed
+
+
+def validate_city_scenario(config: dict, city: str, scenario: str,
+                           observations: pd.DataFrame,
+                           skip_run: bool) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Run (or reuse) a city's model for one scenario and score it.
+
+    Returns:
+        tuple: the station table and metrics table, with a ``scenario`` column.
+    """
+    vcfg = config["validation"]
+    periods = scenario_periods(config, scenario)
+    _, workspace = fairurbtemp.city_folders(config, city, scenario)
+    out_dir = workspace / "validation"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    registry = model_registry(config, city, scenario, skip_run)
+    table = observations.copy()
 
     # Model outputs at the stations
     lon, lat = table["longitude"].to_numpy(), table["latitude"].to_numpy()
@@ -346,34 +403,39 @@ def validate_city(config: dict, city: str, skip_run: bool) -> tuple[pd.DataFrame
             table[label] = sample_raster(registry[rid], lon, lat, 0 if rid == "lulc" else radius)
     outside = table[list(MODEL_OUTPUTS)].isna().all(axis=1)
     if outside.any():
-        LOGGER.warning("%s: %d stations have no model value (outside the AOI or on"
-                       " nodata): %s", city, outside.sum(), list(table.index[outside])[:10])
+        LOGGER.warning("%s, %s: %d stations have no model value (outside the AOI or on"
+                       " nodata): %s", city, scenario, outside.sum(),
+                       list(table.index[outside])[:10])
     for column in ("lulc", "water_distance_m"):
         if column not in table:
-            LOGGER.warning("%s: no '%s' raster in the model outputs", city, column)
+            LOGGER.warning("%s, %s: no '%s' raster in the model outputs", city, scenario, column)
             table[column] = np.nan
     table["lulc_class"] = table["lulc"].map(ESA_CLASSES).fillna("Unknown")
+    table.insert(0, "scenario", scenario)
     table.insert(0, "city", city)
-    for key, value in city_baseline(config, city).items():
+    for key, value in city_baseline(config, city, scenario).items():
         table[key] = value
-    table.drop(columns="file").to_csv(out_dir / "station_values.csv")
+    table.to_csv(out_dir / "station_values.csv")
 
     # Scores
     rows = []
+    title = f"{city}, {scenario} model"
     for period in periods:
         obs_col = f"obs_anomaly_{period}"
         for subset, mask in _subsets(table, vcfg["near_water_m"]).items():
             for label in MODEL_OUTPUTS:
-                rows.append({"city": city, "period": period, "stations": subset, "model": label,
+                rows.append({"scenario": scenario, "city": city, "period": period,
+                             "stations": subset, "model": label,
                              **score(table.loc[mask, obs_col], table.loc[mask, label])})
-        plot_scatter(table, city, period, out_dir / f"scatter_{period}.png")
+        plot_scatter(table, title, period, out_dir / f"scatter_{period}.png")
         if table["water_distance_m"].notna().any():
-            plot_residual_vs_water(table, city, period, out_dir / f"residual_vs_water_{period}.png")
+            plot_residual_vs_water(table, title, period, out_dir / f"residual_vs_water_{period}.png")
     metrics = pd.DataFrame(rows)
     metrics.to_csv(out_dir / "metrics.csv", index=False)
-    absolute_metrics(table, list(periods), vcfg["near_water_m"]).to_csv(
-        out_dir / "absolute_metrics.csv", index=False)
-    return table.drop(columns="file"), metrics
+    absolute = absolute_metrics(table, periods, vcfg["near_water_m"])
+    absolute.insert(0, "scenario", scenario)
+    absolute.to_csv(out_dir / "absolute_metrics.csv", index=False)
+    return table, metrics
 
 
 def _subsets(table: pd.DataFrame, near_water_m: float) -> dict[str, pd.Series]:
@@ -519,32 +581,23 @@ def anomaly_by_water_distance(table: pd.DataFrame, periods: list[str],
 # ----------------------------------------------------------------------
 # Actual temperatures
 # ----------------------------------------------------------------------
-def city_baseline(config: dict, city: str) -> dict:
-    """The t_ref and uhi_max a city's model was run with.
+def city_baseline(config: dict, city: str, scenario: str) -> dict:
+    """The t_ref and uhi_max a city's scenario was run with.
 
-    Recalculated from the rasters named in the args file the data download
-    writes, as ``fairurbtemp.build_ucm_args`` does, with the median of the
-    temperature raster (``t_ref_median``) for comparison: in hilly AOIs the
+    From the run's ``run_args.yml``, with the median of the temperature
+    raster in the AOI (``t_ref_median``) for comparison: in hilly AOIs the
     minimum is set by cold uplands, far below the city's own temperature.
-    NaN if they are missing.
+    NaN if they cannot be read.
     """
-    data_folder, _ = fairurbtemp.city_folders(config, city)
-    args_path = data_folder / "invest_args" / "urban-cooling_args.yaml"
     baseline = {"t_ref": np.nan, "t_ref_median": np.nan, "uhi_max": np.nan}
     try:
-        args = yaml.safe_load(args_path.read_text())
-        baseline["t_ref"] = float(
-            nci_data_library.tools.get_raster_min(args["temperature_raster_path"]))
-        temperature = pygeoprocessing.raster_to_numpy_array(args["temperature_raster_path"])
-        nodata = pygeoprocessing.get_raster_info(args["temperature_raster_path"])["nodata"][0]
-        valid = np.isfinite(temperature)
-        if nodata is not None:
-            valid &= temperature != nodata
-        baseline["t_ref_median"] = float(np.median(temperature[valid]))
-        baseline["uhi_max"] = float(
-            nci_data_library.tools.get_raster_max(args["uhi_magnitude_raster_path"]))
+        args = fairurbtemp.read_run_args(config, city, scenario)
+        baseline["t_ref"] = float(args["t_ref"])
+        baseline["uhi_max"] = float(args["uhi_max"])
+        baseline["t_ref_median"] = fairurbtemp.raster_statistic(
+            args["temperature_raster_path"], "median")
     except Exception as error:  # the comparison still runs without them
-        LOGGER.warning("%s: could not read t_ref and uhi_max (%r)", city, error)
+        LOGGER.warning("%s, %s: could not read t_ref and uhi_max (%r)", city, scenario, error)
     return baseline
 
 
@@ -610,7 +663,8 @@ def absolute_metrics(table: pd.DataFrame, periods: list[str], near_water_m: floa
     return out
 
 
-def plot_absolute(table: pd.DataFrame, periods: list[str], path: Path) -> None:
+def plot_absolute(table: pd.DataFrame, periods: list[str], path: Path,
+                  scenario: str = "") -> None:
     """Modelled T_air against observed mean temperature, per period.
 
     Faint dots are stations (extension's T_air); the large dots are city
@@ -644,7 +698,8 @@ def plot_absolute(table: pd.DataFrame, periods: list[str], path: Path) -> None:
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(handles, labels, frameon=False, fontsize=9, ncol=4,
                loc="upper center", bbox_to_anchor=(0.5, 0.94))
-    fig.suptitle("Modelled vs observed actual temperatures, FAIRUrbTemp cities", fontsize=11)
+    fig.suptitle("Modelled vs observed actual temperatures, FAIRUrbTemp cities"
+                 f"{_scenario_note(scenario)}", fontsize=11)
     fig.tight_layout(rect=(0, 0, 1, 0.88))
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -653,35 +708,17 @@ def plot_absolute(table: pd.DataFrame, periods: list[str], path: Path) -> None:
 # ----------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------
-def main(config_path: str | Path = fairurbtemp.DEFAULT_CONFIG,
-         cities: list[str] | None = None, skip_run: bool = False) -> pd.DataFrame:
-    """Run (or reuse) each city's model, then score it against FAIRUrbTemp.
-
-    Cities that fail are logged and skipped.
+def summarise_scenario(table: pd.DataFrame, city_metrics: pd.DataFrame, scenario: str,
+                       periods: list[str], vcfg: dict,
+                       out_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Pooled scores, the stock vs extension comparison and the actual
+    temperatures for one scenario, over every city.
 
     Returns:
-        pandas.DataFrame: the metrics table for every city and the pooled scores.
+        tuple: the metrics (every city and pooled), bootstrap and
+        actual-temperature tables, each with a ``scenario`` column.
     """
-    config = fairurbtemp.load_config(config_path)
-    vcfg = config["validation"]
-    periods = list(vcfg["periods"])
-    out_dir = Path(config["target_folder"]) / "validation"
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    tables, metrics, failed = [], [], {}
-    for city in cities or list(config["cities"]):
-        try:
-            table, city_metrics = validate_city(config, city, skip_run)
-        except Exception as error:  # keep going with the other cities
-            LOGGER.exception("%s failed", city)
-            failed[city] = repr(error)
-            continue
-        tables.append(table)
-        metrics.append(city_metrics)
-    if not tables:
-        raise RuntimeError(f"Every city failed: {failed}")
-    table = pd.concat(tables)
-    table.to_csv(out_dir / "station_values.csv")
 
     # Pooled scores, each city centred on its own mean
     pooled_rows, class_rows = [], []
@@ -690,54 +727,115 @@ def main(config_path: str | Path = fairurbtemp.DEFAULT_CONFIG,
         obs_col = f"obs_anomaly_{period}"
         for subset, mask in _subsets(centred, vcfg["near_water_m"]).items():
             for label in MODEL_OUTPUTS:
-                pooled_rows.append({"city": "pooled", "period": period, "stations": subset,
-                                    "model": label,
+                pooled_rows.append({"scenario": scenario, "city": "pooled", "period": period,
+                                    "stations": subset, "model": label,
                                     **score(centred.loc[mask, obs_col], centred.loc[mask, label])})
         means = centred.groupby("lulc_class")[[obs_col, *MODEL_OUTPUTS]].mean()
         means = means.rename(columns={obs_col: "observed"})
         means.insert(0, "n", centred.groupby("lulc_class").size())
         means.insert(0, "period", period)
         class_rows.append(means.reset_index())
-    metrics = pd.concat([*metrics, pd.DataFrame(pooled_rows)], ignore_index=True)
+    metrics = pd.concat([city_metrics, pd.DataFrame(pooled_rows)], ignore_index=True)
     metrics.to_csv(out_dir / "metrics.csv", index=False)
     pd.concat(class_rows).to_csv(out_dir / "lulc_class_means.csv", index=False)
-    plot_summary(metrics, periods, out_dir / "summary_pearson_r.png")
+    plot_summary(metrics, periods, out_dir / "summary_pearson_r.png", scenario)
 
     # Stock UCM vs extension: bootstrap change in r, and anomaly by distance to water
-    LOGGER.info("Bootstrapping the change in r...")
+    LOGGER.info("%s: bootstrapping the change in r...", scenario)
     deltas = compare_models(table, periods, vcfg["near_water_m"],
                             int(vcfg.get("bootstrap_samples", 4000)),
                             int(vcfg.get("bootstrap_seed", 42)))
+    deltas.insert(0, "scenario", scenario)
     deltas.to_csv(out_dir / "delta_r_bootstrap.csv", index=False)
     bands_m = vcfg.get("distance_bands_m", [50, 150, 300, 500, 1000])
     anomaly_by_water_distance(table, periods, bands_m).to_csv(
         out_dir / "anomaly_by_water_distance.csv", index=False)
-    plot_water_distance(table, periods, bands_m, out_dir / "anomaly_by_water_distance.png")
+    plot_water_distance(table, periods, bands_m, out_dir / "anomaly_by_water_distance.png",
+                        scenario)
 
     # Actual temperatures, no mean removed
     absolute = absolute_metrics(table, periods, vcfg["near_water_m"], pooled=True)
+    absolute.insert(0, "scenario", scenario)
     absolute.to_csv(out_dir / "absolute_metrics.csv", index=False)
-    plot_absolute(table, periods, out_dir / "absolute_city_means.png")
+    plot_absolute(table, periods, out_dir / "absolute_city_means.png", scenario)
+    return metrics, deltas, absolute
+
+
+def main(config_path: str | Path = fairurbtemp.DEFAULT_CONFIG,
+         cities: list[str] | None = None, scenarios: list[str] | None = None,
+         skip_run: bool = False) -> pd.DataFrame:
+    """Run (or reuse) each city's models, then score them against FAIRUrbTemp.
+
+    Cities and scenarios that fail are logged and skipped.
+
+    Returns:
+        pandas.DataFrame: the metrics table for every scenario, city and the
+        pooled scores.
+    """
+    config = fairurbtemp.load_config(config_path)
+    vcfg = config["validation"]
+    scenarios = fairurbtemp.scenario_names(config, scenarios)
+    for scenario in scenarios:
+        scenario_periods(config, scenario)  # fail early on a bad config
+    out_dir = Path(config["target_folder"]) / "validation"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    tables, metrics, failed = [], [], {}
+    for city in cities or list(config["cities"]):
+        try:
+            table, city_metrics, city_failed = validate_city(config, city, scenarios, skip_run)
+        except Exception as error:  # keep going with the other cities
+            LOGGER.exception("%s failed", city)
+            failed[city] = repr(error)
+            continue
+        failed.update({f"{city}, {s}": e for s, e in city_failed.items()})
+        tables.append(table)
+        metrics.append(city_metrics)
+    if not tables:
+        raise RuntimeError(f"Every city failed: {failed}")
+    table = pd.concat(tables)
+    metrics = pd.concat(metrics, ignore_index=True)
+    table.to_csv(out_dir / "station_values.csv")
+
+    all_metrics, all_deltas, all_absolute = [], [], []
+    for scenario in scenarios:
+        mask = table["scenario"] == scenario
+        if not mask.any():
+            continue
+        results = summarise_scenario(
+            table[mask], metrics[metrics["scenario"] == scenario], scenario,
+            scenario_periods(config, scenario), vcfg, out_dir / scenario)
+        all_metrics.append(results[0])
+        all_deltas.append(results[1])
+        all_absolute.append(results[2])
+    metrics = pd.concat(all_metrics, ignore_index=True)
+    deltas = pd.concat(all_deltas, ignore_index=True)
+    absolute = pd.concat(all_absolute, ignore_index=True)
+    metrics.to_csv(out_dir / "metrics.csv", index=False)
+    deltas.to_csv(out_dir / "delta_r_bootstrap.csv", index=False)
+    absolute.to_csv(out_dir / "absolute_metrics.csv", index=False)
 
     with pd.option_context("display.width", 220, "display.max_columns", 20,
                            "display.float_format", "{:.3f}".format):
-        cols = ["city", "period", "model", "n", "pearson_r", "spearman_rho",
+        pooled = (metrics["city"] == "pooled") & (metrics["stations"] == "all")
+        cols = ["scenario", "period", "model", "n", "pearson_r", "spearman_rho",
                 "rmse_c", "slope", "fit_rmse_c"]
-        t_air = metrics["model"].isin(["stock_t_air", "water_t_air"])
-        print(metrics.loc[(metrics["stations"] == "all") & t_air, cols].to_string(index=False))
+        print("Pooled spatial scores:")
+        print(metrics.loc[pooled, cols].to_string(index=False))
         print("\nChange in r of T_air, extension minus stock UCM (95% bootstrap CI):")
-        cols = ["city", "period", "n", "stock_r", "water_r", "delta_r", "ci_low", "ci_high",
-                "significant"]
+        cols = ["scenario", "city", "period", "n", "stock_r", "water_r", "delta_r",
+                "ci_low", "ci_high", "significant"]
         mask = (deltas["stations"] == "all") & (deltas["model"] == "t_air")
         print(deltas.loc[mask, cols].to_string(index=False))
-        print("\nActual temperatures, T_air vs observed mean (°C):")
-        cols = ["city", "period", "stations", "model", "n", "observed_mean_c",
+        print("\nActual temperatures, pooled, T_air vs observed mean (°C):")
+        cols = ["scenario", "period", "stations", "model", "n", "observed_mean_c",
                 "modelled_mean_c", "bias_c", "rmse_c", "centred_rmse_c", "pearson_r"]
-        mask = (absolute["stations"].isin(["all", "city_means"])
+        mask = ((absolute["city"] == "pooled")
+                & absolute["stations"].isin(["all", "city_means"])
                 & absolute["model"].isin(["stock_t_air", "water_t_air"]))
         print(absolute.loc[mask, cols].to_string(index=False))
     if failed:
-        LOGGER.warning("Cities that failed: %s", failed)
+        LOGGER.warning("Cities or scenarios that failed: %s", failed)
     LOGGER.info("Validation outputs in %s", out_dir)
     return metrics
 
@@ -747,7 +845,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("config", nargs="?", default=fairurbtemp.DEFAULT_CONFIG)
     parser.add_argument("--cities", nargs="+", help="cities to validate (default: all in the config)")
+    parser.add_argument("--scenarios", nargs="+",
+                        help="scenarios to run and validate (default: all in the config)")
     parser.add_argument("--skip-run", action="store_true",
-                        help="reuse the model outputs already in each city's workspace")
+                        help="reuse the model outputs already in each city's scenario workspaces")
     args = parser.parse_args()
-    main(args.config, args.cities, skip_run=args.skip_run)
+    main(args.config, args.cities, args.scenarios, skip_run=args.skip_run)

@@ -6,12 +6,20 @@ city gets its own model run, over an AOI that covers its stations (the
 station extent, buffered, in the city's UTM zone). The comparison with the
 observations is in ``scripts/validate_fairurbtemp.py``.
 
+Each city is run once per scenario in the config's ``scenarios`` block
+(``day`` and ``night`` by default), into ``<target_folder>/<city>/<scenario>``.
+A scenario sets its own UCM args (e.g. ``cc_method``: ``factors`` by day,
+``intensity`` at night), its datasets (e.g. the daytime or night-time UHI
+magnitude), how ``t_ref`` and ``uhi_max`` are taken from them, and its
+water-body post-processing args (e.g. a negative ``water_cooling_capacity``
+for water that warms at night). Downloads are shared by the scenarios.
+
 This module also reads the FAIRUrbTemp station locations and SEF files, for
 the validation script.
 
 Usage::
 
-    python scripts/fairurbtemp.py [configs/fairurbtemp.yml] [--cities Bern Zurich]
+    python scripts/fairurbtemp.py [configs/fairurbtemp.yml] [--cities Bern Zurich] [--scenarios night]
 """
 
 import argparse
@@ -24,6 +32,8 @@ from pathlib import Path
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pygeoprocessing
+import yaml
 from shapely.geometry import box
 
 import nci
@@ -48,6 +58,8 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_CONFIG = REPO_DIR / "configs" / "fairurbtemp.yml"
 _HOURLY_FILE = re.compile(r"_AirTemp_hourly_UTC\.tsv$", re.IGNORECASE)
 _PLAUSIBLE_RANGE_C = (-50.0, 60.0)
+# The args of each run, written to its workspace
+RUN_ARGS_FILE = "run_args.yml"
 
 
 # ----------------------------------------------------------------------
@@ -294,18 +306,60 @@ def make_station_aoi(
     return aoi_path
 
 
-def city_folders(config: dict, city: str) -> tuple[Path, Path]:
-    """Return a city's (data folder, model workspace)."""
-    return Path(config["data_folder"]) / city, Path(config["target_folder"]) / city
+def scenario_names(config: dict, scenarios: list[str] | None = None) -> list[str]:
+    """The scenarios to run: ``scenarios``, or every one in the config."""
+    names = list(config["scenarios"])
+    if scenarios:
+        unknown = sorted(set(scenarios) - set(names))
+        if unknown:
+            raise ValueError(f"Unknown scenarios {unknown}; the config has {names}")
+        return list(scenarios)
+    return names
 
 
-def build_ucm_args(config: dict, city: str) -> dict:
-    """Download a city's data and build the post-processing args.
+def city_folders(config: dict, city: str, scenario: str) -> tuple[Path, Path]:
+    """Return a city's (data folder, model workspace for the scenario).
+
+    The data folder is shared by the scenarios; each scenario gets its own
+    workspace, ``<target_folder>/<city>/<scenario>``.
+    """
+    return (
+        Path(config["data_folder"]) / city,
+        Path(config["target_folder"]) / city / scenario,
+    )
+
+
+def raster_statistic(raster_path: str | Path, statistic: str | float) -> float:
+    """``statistic`` (min, median, mean or max) of a raster's valid pixels.
+
+    A number is returned as it is, so a config can give a fixed value.
+    """
+    if not isinstance(statistic, str):
+        return float(statistic)
+    functions = {"min": np.min, "median": np.median, "mean": np.mean, "max": np.max}
+    if statistic not in functions:
+        raise ValueError(
+            f"Unknown statistic {statistic!r}; use one of {list(functions)}"
+            " or a number"
+        )
+    values = pygeoprocessing.raster_to_numpy_array(str(raster_path)).astype(float)
+    nodata = pygeoprocessing.get_raster_info(str(raster_path))["nodata"][0]
+    valid = np.isfinite(values)
+    if nodata is not None:
+        valid &= values != nodata
+    if not valid.any():
+        raise ValueError(f"{raster_path} has no valid pixels")
+    return float(functions[statistic](values[valid]))
+
+
+def build_ucm_args(config: dict, city: str, scenario: str) -> dict:
+    """Download a city's data and build the post-processing args for a scenario.
 
     Returns:
         dict: args for ``waterbody_postprocessing.execute``.
     """
-    data_folder, target_folder = city_folders(config, city)
+    scfg = config["scenarios"][scenario]
+    data_folder, target_folder = city_folders(config, city, scenario)
     data_folder.mkdir(parents=True, exist_ok=True)
     vcfg = config["validation"]
 
@@ -323,12 +377,13 @@ def build_ucm_args(config: dict, city: str) -> dict:
         year=int(config.get("esa_worldcover_year", 2021)),
     )
     biophysical_table_path = biophysical_table_with_water(
-        Path(config["biophysical_table_path"]),
+        Path(scfg.get("biophysical_table_path") or config["biophysical_table_path"]),
         data_folder,
         config.get("water_lucodes", [80]),
     )
 
     ucm_input_args = {
+        **(scfg.get("ucm_args") or {}),
         "workspace_dir": str(target_folder),
         "lulc": str(lulc_raster_path),
         "aoi_vector_path": str(aoi_vector_path),
@@ -340,15 +395,18 @@ def build_ucm_args(config: dict, city: str) -> dict:
         UCM,
         aoi_vector_path,
         data_folder,
+        data_index_keys=scfg.get("data_index_keys") or None,
         model_args=ucm_input_args,
     )
 
     # t_ref and uhi_max from the downloaded rasters
     ucm_args["t_ref"] = str(
-        nci_data_library.tools.get_raster_min(ucm_args["temperature_raster_path"])
+        raster_statistic(ucm_args["temperature_raster_path"], scfg.get("t_ref", "min"))
     )
     ucm_args["uhi_max"] = str(
-        nci_data_library.tools.get_raster_max(ucm_args["uhi_magnitude_raster_path"])
+        raster_statistic(
+            ucm_args["uhi_magnitude_raster_path"], scfg.get("uhi_max", "max")
+        )
     )
 
     # Fill gaps in ET0 (e.g. over water) with the nearest value
@@ -366,35 +424,79 @@ def build_ucm_args(config: dict, city: str) -> dict:
         )
     ucm_args["ref_eto_raster_path"] = str(interpolated_et0_raster)
 
-    for key in POSTPROCESSING_KEYS:
-        if config.get(key) is not None:
-            ucm_args[key] = config[key]
+    postprocessing = scfg.get("postprocessing") or {}
+    unknown = sorted(set(postprocessing) - set(POSTPROCESSING_KEYS))
+    if unknown:
+        raise ValueError(
+            f"Scenario {scenario!r}: unknown postprocessing keys {unknown}"
+        )
+    for key, value in postprocessing.items():
+        if value is not None:
+            ucm_args[key] = value
     return ucm_args
 
 
-def run_city(config: dict, city: str) -> dict:
-    """Run the UCM and post-processing for one city.
+def run_city(config: dict, city: str, scenario: str) -> dict:
+    """Run the UCM and post-processing for one city and scenario.
+
+    The args used are written to ``<workspace>/run_args.yml``, so the
+    validation can find ``t_ref`` and ``uhi_max``.
 
     Returns:
         dict: the merged UCM and post-processing file registry.
     """
-    ucm_args = build_ucm_args(config, city)
-    LOGGER.info("%s: running the Urban Cooling Model and post-processing...", city)
+    ucm_args = build_ucm_args(config, city, scenario)
+    workspace = Path(ucm_args["workspace_dir"])
+    workspace.mkdir(parents=True, exist_ok=True)
+    with open(workspace / RUN_ARGS_FILE, "w") as f:
+        yaml.safe_dump(
+            {"scenario": scenario, **{k: _plain(v) for k, v in ucm_args.items()}},
+            f,
+            sort_keys=False,
+        )
+    LOGGER.info(
+        "%s, %s: running the Urban Cooling Model and post-processing...", city, scenario
+    )
     file_registry = waterbody_postprocessing.execute(ucm_args)
-    LOGGER.info("%s: done. Workspace: %s", city, ucm_args["workspace_dir"])
+    LOGGER.info("%s, %s: done. Workspace: %s", city, scenario, workspace)
     return file_registry
 
 
+def read_run_args(config: dict, city: str, scenario: str) -> dict:
+    """The args of a city and scenario's last run, from ``run_args.yml``."""
+    _, workspace = city_folders(config, city, scenario)
+    path = workspace / RUN_ARGS_FILE
+    if not path.exists():
+        raise FileNotFoundError(f"{path} not found; run the scenario first")
+    with open(path) as f:
+        return yaml.safe_load(f)
+
+
+def _plain(value):
+    """A value as YAML can write it safely."""
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
 def main(
-    config_path: str | Path = DEFAULT_CONFIG, cities: list[str] | None = None
+    config_path: str | Path = DEFAULT_CONFIG,
+    cities: list[str] | None = None,
+    scenarios: list[str] | None = None,
 ) -> dict:
-    """Run the UCM and post-processing for each city.
+    """Run the UCM and post-processing for each city and scenario.
 
     Returns:
-        dict: city -> file registry.
+        dict: (city, scenario) -> file registry.
     """
     config = load_config(config_path)
-    return {city: run_city(config, city) for city in cities or list(config["cities"])}
+    return {
+        (city, scenario): run_city(config, city, scenario)
+        for city in cities or list(config["cities"])
+        for scenario in scenario_names(config, scenarios)
+    }
 
 
 if __name__ == "__main__":
@@ -404,5 +506,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--cities", nargs="+", help="cities to run (default: all in the config)"
     )
+    parser.add_argument(
+        "--scenarios", nargs="+", help="scenarios to run (default: all in the config)"
+    )
     args = parser.parse_args()
-    main(args.config, args.cities)
+    main(args.config, args.cities, args.scenarios)

@@ -73,8 +73,9 @@ _new_inputs = [
         about=gettext(
             "Heat mitigation added at the edge of a compact water body at"
             " least 'water area saturation' in area. It is added on top of the"
-            " local cooling capacity and the green area effect. Defaults to"
-            " 0.95."
+            " local cooling capacity and the green area effect. A negative"
+            " value makes water warm its surroundings instead (e.g. at night),"
+            " and HM can then fall below 0. Defaults to 0.95."
         ),
         units=None,
         required=False,
@@ -209,6 +210,17 @@ _new_outputs = [
         "water_distance.tif",
         "Distance (m) to the nearest water pixel; 0 on water. Nodata beyond"
         " 3 times the largest water cooling distance.",
+    ),
+    spec.SingleBandRasterOutput(
+        id="nearest_water_body",
+        path=f"{POSTPROCESSING_DIR}/intermediate/nearest_water_body.tif",
+        about=gettext(
+            "Number of the water body that the nearest water pixel belongs to"
+            " (as in water_body_labels). Nodata beyond 3 times the largest"
+            " water cooling distance."
+        ),
+        data_type=int,
+        units=None,
     ),
     _intermediate_raster_output(
         "water_body_area",
