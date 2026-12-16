@@ -1,0 +1,33 @@
+name: project-mangroves
+channels:
+  - conda-forge
+dependencies:
+  # Basic dependencies
+  - python>=3.14
+  - numpy
+  - pandas
+  - scipy
+  - matplotlib
+  - pyyaml
+  - tqdm
+
+  # Geospatial dependencies
+  - natcap.invest
+  - pygeoprocessing
+  - gdal
+  - geopandas
+  - shapely
+
+  # MkDocs and documentation packages
+  - mkdocs-material
+  - mkdocstrings-python
+  - mdx_truly_sane_lists
+
+  # Additional dependencies via pip
+  - pip
+  - pip:
+      - mkdocs-mermaid2-plugin
+      - "git+https://github.com/natcapinsights/data-documenter.git@v0.2.0-cn"
+      - "git+https://github.com/natcapinsights/data-extractor.git@v0.1.0"
+      - "git+https://github.com/natcapinsights/nci-data-library.git@v0.2.0-cn"
+      - "git+https://github.com/natcapinsights/nci.git@v.0.1.0"
